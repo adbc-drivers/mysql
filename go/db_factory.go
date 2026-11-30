@@ -51,12 +51,44 @@ func (f *MySQLDBFactory) CreateDB(ctx context.Context, driverName string, opts m
 		return nil, err
 	}
 
-	db, err := sql.Open(driverName, dsn)
+	var db *sql.DB
+	// An empty token is an error, so it can't fall back to password authentication
+	if token, ok := opts[OptionKeyOIDCToken]; ok {
+		db, err = openWithOIDCToken(dsn, token)
+	} else {
+		db, err = sql.Open(driverName, dsn)
+	}
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxIdleConns(0)
 	return db, nil
+}
+
+// openWithOIDCToken opens a database that authenticates with an OpenID Connect
+// token. A DSN can't hold the token, so it's set on the parsed config.
+func openWithOIDCToken(dsn, token string) (*sql.DB, error) {
+	cfg, err := mysql.ParseDSN(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse DSN for OpenID Connect authentication: %w", err)
+	}
+	// The token is a bearer credential, so it must only be sent to a server
+	// whose identity has been verified.
+	if cfg.TLS == nil {
+		return nil, fmt.Errorf("%s requires TLS, set tls=true in the URI", OptionKeyOIDCToken)
+	}
+	if cfg.TLS.InsecureSkipVerify && cfg.TLS.VerifyConnection == nil && cfg.TLS.VerifyPeerCertificate == nil {
+		return nil, fmt.Errorf("%s requires TLS with server verification, tls=skip-verify and tls=preferred are not supported", OptionKeyOIDCToken)
+	}
+	if err := cfg.Apply(mysql.OIDCToken(token)); err != nil {
+		return nil, fmt.Errorf("invalid %s: %w", OptionKeyOIDCToken, err)
+	}
+
+	connector, err := mysql.NewConnector(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return sql.OpenDB(connector), nil
 }
 
 // applyUTCSettings parses the DSN, forces client-side time parsing to UTC, and
