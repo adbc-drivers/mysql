@@ -37,6 +37,7 @@ import (
 
 const (
 	OptionKeyVendor               = "mysql.vendor"
+	OptionKeyOIDCToken            = "mysql.oidc.token"
 	OptionKeyZeroDatetimeBehavior = "mysql.query.zero_datetime_behavior"
 
 	OptionValueVendorMySQL    = "mysql"

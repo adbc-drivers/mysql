@@ -101,6 +101,28 @@ Examples:
 - `user@tcp(127.0.0.1:3306)/mydb`
 - `user:pass@unix(/tmp/mysql.sock)/mydb`
 
+### OpenID Connect Authentication
+
+To authenticate with an OpenID Connect token, set the `mysql.oidc.token` option to the token. The server must support it, such as through the `authentication_openid_connect` plugin in MySQL or `authentication_jwt` users in StarRocks.
+
+```python
+from adbc_driver_manager import dbapi
+
+con = dbapi.connect(
+    driver="mysql",
+    db_kwargs={
+        "uri": "mysql://user@host:3306/mydb?tls=true",
+        "mysql.oidc.token": token,
+    },
+)
+```
+
+- TLS with server verification is required. `tls=skip-verify` and `tls=preferred` are rejected.
+- The server's certificate must be trusted by the system. On Linux, a private CA can be trusted by setting the `SSL_CERT_FILE` environment variable to its certificate file before starting the process.
+- Unix sockets are not supported.
+- If a password is also set, it is ignored.
+- The token is fixed when the database is opened. Once it expires, new connections fail and the database must be reopened with a new token.
+
 ## Feature & Type Support
 
 {{ features|safe }}
