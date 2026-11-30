@@ -103,7 +103,7 @@ Examples:
 
 ### OpenID Connect Authentication
 
-To authenticate with an OpenID Connect token, set the `mysql.oidc.token` option to the token. The server must support it, such as through the `authentication_openid_connect` plugin in MySQL or `authentication_jwt` users in StarRocks.
+To authenticate with an OpenID Connect token, set the `mysql.auth.oidc.token` option to the token. The server must support it, such as through the `authentication_openid_connect` plugin in MySQL or `authentication_jwt` users in StarRocks.
 
 ```python
 from adbc_driver_manager import dbapi
@@ -112,7 +112,7 @@ con = dbapi.connect(
     driver="mysql",
     db_kwargs={
         "uri": "mysql://user@host:3306/mydb?tls=true",
-        "mysql.oidc.token": token,
+        "mysql.auth.oidc.token": token,
     },
 )
 ```
