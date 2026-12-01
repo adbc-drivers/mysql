@@ -17,8 +17,8 @@ module github.com/adbc-drivers/mysql
 go 1.27.4
 
 require (
-	github.com/adbc-drivers/driverbase-go/driverbase v0.0.0-20261109034954-869784ceb17f
-	github.com/adbc-drivers/driverbase-go/sqlwrapper v0.0.0-20261109034954-869784ceb17f
+	github.com/adbc-drivers/driverbase-go/driverbase v0.0.0-20261201203317-cdb3752d9f5e
+	github.com/adbc-drivers/driverbase-go/sqlwrapper v0.0.0-20261201203317-cdb3752d9f5e
 	github.com/adbc-drivers/driverbase-go/validation v0.0.0-20260817015335-4ff17728aee2
 	github.com/apache/arrow-adbc/go/adbc v1.13.0
 	github.com/apache/arrow-go/v18 v18.9.0
@@ -66,7 +66,7 @@ require (
 	go.opentelemetry.io/otel/trace v1.47.0 // indirect
 	go.opentelemetry.io/proto/otlp v1.11.1 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
-	golang.org/x/exp v0.0.0-20261109185158-a52e3aef5920 // indirect
+	golang.org/x/exp v0.0.0-20261113113407-e3970619a1a4 // indirect
 	golang.org/x/mod v0.43.0 // indirect
 	golang.org/x/net v0.62.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
