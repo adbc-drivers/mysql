@@ -70,7 +70,7 @@ func (m MySQLErrorInspector) InspectError(err error, defaultStatus adbc.Status) 
 			status = adbc.StatusInvalidData
 		case 1205: // ER_LOCK_WAIT_TIMEOUT
 			status = adbc.StatusTimeout
-		case 1213: // ER_LOCK_DEADLOCK
+		case 1213, 1317: // ER_LOCK_DEADLOCK, ER_QUERY_INTERRUPTED
 			status = adbc.StatusCancelled
 		case 2002, 2003, 2006, 2013: // Various connection errors
 			status = adbc.StatusIO

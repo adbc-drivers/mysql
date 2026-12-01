@@ -22,9 +22,6 @@ import (
 	"strings"
 	"time"
 
-	// register the "mysql" driver with database/sql
-	_ "github.com/go-sql-driver/mysql"
-
 	"github.com/adbc-drivers/driverbase-go/driverbase"
 	sqlwrapper "github.com/adbc-drivers/driverbase-go/sqlwrapper"
 	"github.com/apache/arrow-adbc/go/adbc"
@@ -33,6 +30,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/extensions"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/go-ext/variant"
+	nativemysql "github.com/go-sql-driver/mysql"
 )
 
 const (
@@ -451,6 +449,8 @@ func (m *mySQLTypeConverter) ConvertArrowToGo(arrowArray arrow.Array, index int,
 type mysqlConnectionImpl struct {
 	*sqlwrapper.ConnectionImplBase // Embed sqlwrapper connection for all standard functionality
 
+	sessionID            uint64
+	serverUUID           string
 	version              string
 	vendor               string
 	zeroDatetimeBehavior zeroDatetimeBehavior
@@ -579,6 +579,13 @@ func (c *mysqlConnectionImpl) NewStatement(ctx context.Context) (adbc.StatementW
 		}
 		return nil, err
 	}
+	if c.vendor == OptionValueVendorMySQL {
+		if c.sessionID == 0 {
+			if err := c.Conn.QueryRowContext(ctx, "SELECT CONNECTION_ID(), @@server_uuid").Scan(&c.sessionID, &c.serverUUID); err != nil {
+				return nil, errors.Join(err, stmt.Close(ctx))
+			}
+		}
+	}
 	return stmt, nil
 }
 
@@ -667,4 +674,23 @@ func NewDriver(alloc memory.Allocator) driverbase.DriverWithContext {
 		adbc.InfoCode(infoSqlIdentifierQuoteChar): "`",
 	})
 	return &mysqlDriver{Driver: driver}
+}
+
+func (s *mysqlStatement) InterruptQuery(ctx context.Context, cancelQuery context.CancelFunc) error {
+	c := s.Conn.Derived.(*mysqlConnectionImpl)
+	if c.vendor != OptionValueVendorMySQL {
+		cancelQuery()
+		return nil
+	}
+	// On a UUID mismatch EXP(1000) raises ER_DATA_OUT_OF_RANGE before KILL
+	// receives a thread ID. This avoids relying on a reserved thread ID.
+	query := fmt.Sprintf("KILL QUERY IF(@@server_uuid = X'%x', %d, EXP(1000))", c.serverUUID, c.sessionID)
+	if _, err := c.Db.ExecContext(ctx, query); err != nil {
+		var mysqlErr *nativemysql.MySQLError
+		if errors.As(err, &mysqlErr) && mysqlErr.Number == 1690 {
+			return s.Base().ErrorHelper.InvalidState("control connection reached a different MySQL server")
+		}
+		return err
+	}
+	return nil
 }
