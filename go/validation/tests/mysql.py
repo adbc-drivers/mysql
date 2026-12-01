@@ -48,6 +48,10 @@ class MySQLQuirks(model.DriverQuirks):
         current_schema="",  # getSchemas() returns empty - no schema concept (also JDBC behavior)
         secondary_catalog="secondary",
         secondary_catalog_schema="",
+        supported_info_fields={
+            "sql_schema_term": "",
+            "sql_catalog_term": "database",
+        },
         supported_xdbc_fields=[],
     )
     setup = model.DriverSetup(
