@@ -49,6 +49,7 @@ supported_types:
 supported_relations:
 - "FETCH"
 - "FILTER"
+- "PROJECT"
 - relation: "READ"
   read_types:
   - "NAMED_TABLE"

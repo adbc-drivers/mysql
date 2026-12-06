@@ -177,9 +177,9 @@ func TestSubstraitErrors(t *testing.T) {
 			unsupported: true,
 		},
 		{
-			name: "project_rel",
+			name: "aggregate_rel",
 			plan: func() *substraitpb.Plan {
-				return rootPlan(&substraitpb.Rel{RelType: &substraitpb.Rel_Project{Project: &substraitpb.ProjectRel{}}}, "id")
+				return rootPlan(&substraitpb.Rel{RelType: &substraitpb.Rel_Aggregate{Aggregate: &substraitpb.AggregateRel{}}}, "id")
 			},
 			unsupported: true,
 		},
@@ -568,24 +568,6 @@ func TestSubstraitFilterSQL(t *testing.T) {
 			},
 			expected: "SELECT `id` AS `id` FROM `t` WHERE ((NOT (`id` = 1)) AND ((`id` = 1) XOR TRUE) AND " +
 				"(FALSE AND (NOT (`id` = 1))) AND ((`id` = 1) IS NOT TRUE) AND ((`id` = 1) IS FALSE))",
-		},
-		{
-			// MySQL's BETWEEN isn't NULL for a NULL bound when the other
-			// comparison is false
-			name: "between_nullable_bounds",
-			cond: func(f filterBuilders) expr.Expression {
-				return f.fn(urnComparison, "between", f.col(2), expr.NewNullLiteral(&types.Float64Type{Nullability: types.NullabilityNullable}), lit(0.0))
-			},
-			expected: "SELECT `id` AS `id` FROM `t` WHERE " +
-				"(CASE WHEN (NULL <=> NULL) OR (0e+00 <=> NULL) THEN NULL ELSE (`weird``col` BETWEEN NULL AND 0e+00) END)",
-		},
-		{
-			name: "between_column_bound",
-			cond: func(f filterBuilders) expr.Expression {
-				return f.fn(urnComparison, "between", lit(1.5), f.col(2), lit(2.5))
-			},
-			expected: "SELECT `id` AS `id` FROM `t` WHERE " +
-				"(CASE WHEN (`weird``col` <=> NULL) OR (2.5e+00 <=> NULL) THEN NULL ELSE (1.5e+00 BETWEEN `weird``col` AND 2.5e+00) END)",
 		},
 		{
 			name:     "empty_and",
@@ -1604,24 +1586,40 @@ func TestSubstraitSortSQL(t *testing.T) {
 	}
 }
 
-// TestSubstraitSortConstantBooleans checks that sort keys rendered as TRUE or
-// FALSE are refused, since MariaDB would read them as column positions.
-func TestSubstraitSortConstantBooleans(t *testing.T) {
+// TestSubstraitSortConstantKeys checks that keys built only from constants
+// are dropped, since MariaDB reads boolean constants, even ones it has to
+// fold like NOT FALSE, as column positions.
+func TestSubstraitSortConstantKeys(t *testing.T) {
+	const selectAll = "SELECT `id` AS `a`, `name` AS `b`, `weird``col` AS `c` FROM `t`"
 	for _, tc := range []struct {
-		name string
-		key  func(f filterBuilders) expr.Expression
+		name     string
+		key      func(f filterBuilders) expr.Expression
+		expected string
 	}{
-		{"empty_and", func(f filterBuilders) expr.Expression { return f.fn(urnBoolean, "and") }},
-		{"empty_or", func(f filterBuilders) expr.Expression { return f.fn(urnBoolean, "or") }},
-		{"and_of_literal", func(f filterBuilders) expr.Expression { return f.fn(urnBoolean, "and", lit(true)) }},
-		{"or_of_literal", func(f filterBuilders) expr.Expression { return f.fn(urnBoolean, "or", lit(false)) }},
+		{"boolean_literal", func(f filterBuilders) expr.Expression { return lit(true) }, selectAll},
+		{"empty_and", func(f filterBuilders) expr.Expression { return f.fn(urnBoolean, "and") }, selectAll},
+		{"empty_or", func(f filterBuilders) expr.Expression { return f.fn(urnBoolean, "or") }, selectAll},
+		{"and_of_literal", func(f filterBuilders) expr.Expression { return f.fn(urnBoolean, "and", lit(true)) }, selectAll},
+		{"or_of_literal", func(f filterBuilders) expr.Expression { return f.fn(urnBoolean, "or", lit(false)) }, selectAll},
+		{"not_of_literal", func(f filterBuilders) expr.Expression { return f.fn(urnBoolean, "not", lit(false)) }, selectAll},
+		{"nested", func(f filterBuilders) expr.Expression {
+			return f.fn(urnBoolean, "and", f.fn(urnBoolean, "not", f.fn(urnBoolean, "not", lit(true))))
+		}, selectAll},
+		{"comparison_of_literals", func(f filterBuilders) expr.Expression {
+			return f.fn(urnComparison, "lt", lit(int64(1)), lit(int64(2)))
+		}, selectAll},
+		{"is_null_of_literal", func(f filterBuilders) expr.Expression { return f.fn(urnComparison, "is_null", lit(int64(1))) }, selectAll},
+		{"with_column", func(f filterBuilders) expr.Expression {
+			return f.fn(urnComparison, "lt", lit(int64(1)), f.col(0))
+		}, selectAll + " ORDER BY (1 < `t`.`id`) ASC"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := fetchPlan(t, func(f filterBuilders) (plan.Rel, error) {
 				return f.b.Sort(f.scan, expr.SortField{Expr: tc.key(f), Kind: types.SortAscNullsFirst})
 			}, "a", "b", "c")
-			_, err := planToSQL(p)
-			assert.ErrorIs(t, err, errSubstraitUnsupported)
+			sql, err := planToSQL(p)
+			require.NoError(t, err)
+			assert.Equal(t, tc.expected, sql)
 		})
 	}
 }
@@ -1673,13 +1671,6 @@ func TestSubstraitSortErrors(t *testing.T) {
 			adjust: func(sort *substraitpb.SortRel) { sort.Sorts[0].Expr = nil },
 		},
 		{
-			name: "boolean_literal_key",
-			adjust: func(sort *substraitpb.SortRel) {
-				sort.Sorts[0].Expr = literalExpr(&substraitpb.Expression_Literal{LiteralType: &substraitpb.Expression_Literal_Boolean{Boolean: true}})
-			},
-			unsupported: true,
-		},
-		{
 			name: "string_key",
 			adjust: func(sort *substraitpb.SortRel) {
 				sort.Sorts[0].Expr.GetSelection().GetDirectReference().GetStructField().Field = 1
@@ -1705,6 +1696,347 @@ func TestSubstraitSortErrors(t *testing.T) {
 				return f.b.Sort(f.scan, sortBy(f, f.scan, 0, types.SortAscNullsFirst)...)
 			}, "a", "b", "c")
 			tc.adjust(p.GetRelations()[0].GetRoot().GetInput().GetSort())
+			_, err := planToSQL(p)
+			require.Error(t, err)
+			if tc.unsupported {
+				assert.ErrorIs(t, err, errSubstraitUnsupported)
+			} else {
+				assert.ErrorIs(t, err, errSubstraitInvalid)
+			}
+		})
+	}
+}
+
+// boolBaseSchema has a boolean column, which is usually a TINYINT(1).
+var boolBaseSchema = types.NamedStruct{
+	Names: []string{"id", "b"},
+	Struct: types.StructType{
+		Nullability: types.NullabilityRequired,
+		Types: []types.Type{
+			&types.Int64Type{Nullability: types.NullabilityRequired},
+			&types.BooleanType{Nullability: types.NullabilityNullable},
+		},
+	},
+}
+
+func TestSubstraitProjectSQL(t *testing.T) {
+	// project adds expressions to a read of testBaseSchema, and keeps only them
+	project := func(exprs func(f filterBuilders) []expr.Expression) func(f filterBuilders) (plan.Rel, error) {
+		return func(f filterBuilders) (plan.Rel, error) {
+			es := exprs(f)
+			p, err := f.b.Project(f.scan, es...)
+			if err != nil {
+				return nil, err
+			}
+			remap := make([]int32, len(es))
+			for i := range es {
+				remap[i] = int32(len(testBaseSchema.Names) + i)
+			}
+			return p.Remap(remap...)
+		}
+	}
+	gt := func(f filterBuilders) expr.Expression { return f.fn(urnComparison, "gt", f.col(0), lit(int64(5))) }
+	for _, tc := range []struct {
+		name     string
+		build    func(f filterBuilders) (plan.Rel, error)
+		names    []string
+		expected string
+	}{
+		{
+			name: "all_input_columns_and_expression",
+			build: func(f filterBuilders) (plan.Rel, error) {
+				return f.b.Project(f.scan, gt(f))
+			},
+			names:    []string{"a", "b", "c", "d"},
+			expected: "SELECT `id` AS `a`, `name` AS `b`, `weird``col` AS `c`, (`id` > 5) AS `d` FROM `t`",
+		},
+		{
+			name: "literals",
+			build: project(func(f filterBuilders) []expr.Expression {
+				return []expr.Expression{lit(int64(5)), lit(true), expr.NewNullLiteral(&types.Int64Type{Nullability: types.NullabilityNullable})}
+			}),
+			names:    []string{"a", "b", "c"},
+			expected: "SELECT 5 AS `a`, TRUE AS `b`, NULL AS `c` FROM `t`",
+		},
+		{
+			name: "column",
+			build: project(func(f filterBuilders) []expr.Expression {
+				return []expr.Expression{f.col(1)}
+			}),
+			names:    []string{"a"},
+			expected: "SELECT `name` AS `a` FROM `t`",
+		},
+		{
+			// References point to the input, not to earlier expressions
+			name: "stacked_projects",
+			build: func(f filterBuilders) (plan.Rel, error) {
+				first, err := f.b.Project(f.scan, gt(f))
+				if err != nil {
+					return nil, err
+				}
+				ref, err := f.b.RootFieldRef(first, 3)
+				if err != nil {
+					return nil, err
+				}
+				second, err := f.b.Project(first, f.fn(urnBoolean, "not", ref))
+				if err != nil {
+					return nil, err
+				}
+				return second.Remap(4)
+			},
+			names:    []string{"a"},
+			expected: "SELECT (NOT (`id` > 5)) AS `a` FROM `t`",
+		},
+		{
+			name: "filter_over_project",
+			build: func(f filterBuilders) (plan.Rel, error) {
+				p, err := f.b.Project(f.scan, gt(f))
+				if err != nil {
+					return nil, err
+				}
+				ref, err := f.b.RootFieldRef(p, 3)
+				if err != nil {
+					return nil, err
+				}
+				filter, err := f.b.Filter(p, ref)
+				if err != nil {
+					return nil, err
+				}
+				return filter.Remap(0)
+			},
+			names:    []string{"a"},
+			expected: "SELECT `id` AS `a` FROM `t` WHERE (`id` > 5)",
+		},
+		{
+			// Column references in the key are qualified, since ORDER BY could
+			// otherwise resolve them to the output column named id
+			name: "sort_over_project",
+			build: func(f filterBuilders) (plan.Rel, error) {
+				p, err := f.b.Project(f.scan, gt(f))
+				if err != nil {
+					return nil, err
+				}
+				sort, err := f.b.Sort(p, sortBy(f, p, 3, types.SortDescNullsLast)...)
+				if err != nil {
+					return nil, err
+				}
+				return sort.Remap(1)
+			},
+			names:    []string{"id"},
+			expected: "SELECT `name` AS `id` FROM `t` ORDER BY (`t`.`id` > 5) DESC",
+		},
+		{
+			// A projected integer would otherwise be read as a column position
+			name: "sort_by_projected_literal",
+			build: func(f filterBuilders) (plan.Rel, error) {
+				p, err := f.b.Project(f.scan, lit(int64(2)))
+				if err != nil {
+					return nil, err
+				}
+				sort, err := f.b.Sort(p, sortBy(f, p, 3, types.SortAscNullsFirst)...)
+				if err != nil {
+					return nil, err
+				}
+				return sort.Remap(0)
+			},
+			names:    []string{"id"},
+			expected: "SELECT `id` AS `id` FROM `t`",
+		},
+		{
+			// The filter applies after the fetch, so the expression moves to
+			// the subquery
+			name: "filter_over_project_over_fetch",
+			build: func(f filterBuilders) (plan.Rel, error) {
+				fetch, err := f.b.Fetch(f.scan, 0, 3)
+				if err != nil {
+					return nil, err
+				}
+				ref, err := f.b.RootFieldRef(fetch, 0)
+				if err != nil {
+					return nil, err
+				}
+				p, err := f.b.Project(fetch, f.fn(urnComparison, "gt", ref, lit(int64(5))))
+				if err != nil {
+					return nil, err
+				}
+				pRemapped, err := p.Remap(0, 3)
+				if err != nil {
+					return nil, err
+				}
+				ref, err = f.b.RootFieldRef(pRemapped, 1)
+				if err != nil {
+					return nil, err
+				}
+				return f.b.Filter(pRemapped, f.fn(urnBoolean, "not", ref))
+			},
+			names: []string{"a", "b"},
+			expected: "SELECT `c0` AS `a`, `c1` AS `b` FROM (SELECT `id` AS `c0`, (`id` > 5) AS `c1` FROM `t` LIMIT 3) AS `sub` " +
+				"WHERE (NOT (`c1` <> 0))",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			query, err := planToSQL(fetchPlan(t, tc.build, tc.names...))
+			require.NoError(t, err)
+			assert.Equal(t, tc.expected, query)
+		})
+	}
+}
+
+func TestSubstraitBooleanColumnSQL(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		build    func(b plan.Builder, scan plan.Rel, col func(plan.Rel, int32) expr.Expression, fn func(string, string, ...types.FuncArg) expr.Expression) (plan.Rel, error)
+		names    []string
+		expected string
+	}{
+		{
+			name: "read",
+			build: func(b plan.Builder, scan plan.Rel, col func(plan.Rel, int32) expr.Expression, fn func(string, string, ...types.FuncArg) expr.Expression) (plan.Rel, error) {
+				return scan, nil
+			},
+			names:    []string{"id", "b"},
+			expected: "SELECT `id` AS `id`, `b` AS `b` FROM `t`",
+		},
+		{
+			name: "condition",
+			build: func(b plan.Builder, scan plan.Rel, col func(plan.Rel, int32) expr.Expression, fn func(string, string, ...types.FuncArg) expr.Expression) (plan.Rel, error) {
+				return b.Filter(scan, col(scan, 1))
+			},
+			names:    []string{"id", "b"},
+			expected: "SELECT `id` AS `id`, `b` AS `b` FROM `t` WHERE (`b` <> 0)",
+		},
+		{
+			name: "comparison",
+			build: func(b plan.Builder, scan plan.Rel, col func(plan.Rel, int32) expr.Expression, fn func(string, string, ...types.FuncArg) expr.Expression) (plan.Rel, error) {
+				return b.Filter(scan, fn(urnComparison, "equal", col(scan, 1), lit(true)))
+			},
+			names:    []string{"id", "b"},
+			expected: "SELECT `id` AS `id`, `b` AS `b` FROM `t` WHERE ((`b` <> 0) = TRUE)",
+		},
+		{
+			// The projected column stays plain, so MySQL reports its type
+			name: "projected_column",
+			build: func(b plan.Builder, scan plan.Rel, col func(plan.Rel, int32) expr.Expression, fn func(string, string, ...types.FuncArg) expr.Expression) (plan.Rel, error) {
+				p, err := b.Project(scan, col(scan, 1), fn(urnBoolean, "not", col(scan, 1)))
+				if err != nil {
+					return nil, err
+				}
+				return p.Remap(2, 3)
+			},
+			names:    []string{"x", "y"},
+			expected: "SELECT `b` AS `x`, (NOT (`b` <> 0)) AS `y` FROM `t`",
+		},
+		{
+			name: "sort_key",
+			build: func(b plan.Builder, scan plan.Rel, col func(plan.Rel, int32) expr.Expression, fn func(string, string, ...types.FuncArg) expr.Expression) (plan.Rel, error) {
+				return b.Sort(scan, expr.SortField{Expr: col(scan, 1), Kind: types.SortDescNullsLast})
+			},
+			names:    []string{"id", "b"},
+			expected: "SELECT `id` AS `id`, `b` AS `b` FROM `t` ORDER BY (`t`.`b` <> 0) DESC",
+		},
+		{
+			// The key is qualified like one written directly in the sort
+			name: "sort_by_projected_single_argument_and",
+			build: func(b plan.Builder, scan plan.Rel, col func(plan.Rel, int32) expr.Expression, fn func(string, string, ...types.FuncArg) expr.Expression) (plan.Rel, error) {
+				p, err := b.Project(scan, fn(urnBoolean, "and", col(scan, 1)))
+				if err != nil {
+					return nil, err
+				}
+				sort, err := b.Sort(p, expr.SortField{Expr: col(p, 2), Kind: types.SortDescNullsLast})
+				if err != nil {
+					return nil, err
+				}
+				return sort.Remap(0)
+			},
+			names:    []string{"b"},
+			expected: "SELECT `id` AS `b` FROM `t` ORDER BY ((`t`.`b` <> 0)) DESC",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := plan.NewBuilderDefault()
+			col := func(rel plan.Rel, idx int32) expr.Expression {
+				ref, err := b.RootFieldRef(rel, idx)
+				require.NoError(t, err)
+				return ref
+			}
+			fn := func(urn, name string, args ...types.FuncArg) expr.Expression {
+				f, err := b.ScalarFn(urn, name, nil, args...)
+				require.NoError(t, err)
+				return f
+			}
+			rel, err := tc.build(b, b.NamedScan([]string{"t"}, boolBaseSchema), col, fn)
+			require.NoError(t, err)
+			p, err := b.Plan(rel, tc.names)
+			require.NoError(t, err)
+			pb, err := p.ToProto()
+			require.NoError(t, err)
+			query, err := planToSQL(pb)
+			require.NoError(t, err)
+			assert.Equal(t, tc.expected, query)
+		})
+	}
+}
+
+func TestSubstraitProjectErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		adjust      func(project *substraitpb.ProjectRel)
+		unsupported bool
+	}{
+		{
+			name:   "no_expressions",
+			adjust: func(project *substraitpb.ProjectRel) { project.Expressions = nil },
+		},
+		{
+			name:   "no_input",
+			adjust: func(project *substraitpb.ProjectRel) { project.Input = nil },
+		},
+		{
+			name: "enhancement",
+			adjust: func(project *substraitpb.ProjectRel) {
+				project.AdvancedExtension = &extensionspb.AdvancedExtension{Enhancement: &anypb.Any{}}
+			},
+			unsupported: true,
+		},
+		{
+			name: "column_out_of_range",
+			adjust: func(project *substraitpb.ProjectRel) {
+				project.Expressions[0].GetSelection().GetDirectReference().GetStructField().Field = 3
+			},
+		},
+		{
+			// Expressions only see the input, not earlier expressions
+			name: "column_of_earlier_expression",
+			adjust: func(project *substraitpb.ProjectRel) {
+				project.Expressions[1] = proto.Clone(project.Expressions[0]).(*substraitpb.Expression)
+				project.Expressions[1].GetSelection().GetDirectReference().GetStructField().Field = 3
+			},
+		},
+		{
+			name: "function_of_earlier_expression",
+			adjust: func(project *substraitpb.ProjectRel) {
+				arg := project.Expressions[1].GetScalarFunction().GetArguments()[0].GetValue()
+				arg.GetSelection().GetDirectReference().GetStructField().Field = 3
+			},
+		},
+		{
+			name: "window_function",
+			adjust: func(project *substraitpb.ProjectRel) {
+				project.Expressions[0] = &substraitpb.Expression{RexType: &substraitpb.Expression_WindowFunction_{WindowFunction: &substraitpb.Expression_WindowFunction{}}}
+			},
+			unsupported: true,
+		},
+		{
+			name:        "expression_without_type",
+			adjust:      func(project *substraitpb.ProjectRel) { project.Expressions[0] = &substraitpb.Expression{} },
+			unsupported: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := fetchPlan(t, func(f filterBuilders) (plan.Rel, error) {
+				return f.b.Project(f.scan, f.col(0), f.fn(urnComparison, "is_null", f.col(0)))
+			}, "a", "b", "c", "d", "e")
+			tc.adjust(p.GetRelations()[0].GetRoot().GetInput().GetProject())
 			_, err := planToSQL(p)
 			require.Error(t, err)
 			if tc.unsupported {

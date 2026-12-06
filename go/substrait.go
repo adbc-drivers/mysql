@@ -58,13 +58,15 @@ func substraitToSQL(serialized []byte) (string, error) {
 type sqlExpr struct {
 	sql string
 	typ *substraitpb.Type
-	// notNull is set for expressions that are never NULL. Currently only
-	// non-null literals set it, since base_schema nullability isn't checked
-	// against the table.
-	notNull bool
 	// column is the unquoted name of the column, for expressions that are a
 	// column of a table or subquery
 	column string
+	// constant is set for literals and functions of constants, including
+	// through references to projected constants
+	constant bool
+	// qualified is the expression with its column references qualified. It's
+	// set for projected expressions that aren't a column.
+	qualified string
 }
 
 // selectQuery is the SQL form of a relation: a SELECT from a table or a
@@ -158,6 +160,8 @@ func (q *selectQuery) qualifiedColumns() []sqlExpr {
 		columns[i] = col
 		if col.column != "" {
 			columns[i].sql = q.qualifier() + "." + quoteIdentifier(col.column)
+		} else if col.qualified != "" {
+			columns[i].sql = col.qualified
 		}
 	}
 	return columns
@@ -250,8 +254,8 @@ type extensionFunction struct {
 }
 
 // planToSQL translates a Substrait plan into a MySQL query. Currently only
-// FilterRels, FetchRels and SortRels over a ReadRel over a NamedTable are
-// supported.
+// FilterRels, FetchRels, SortRels and ProjectRels over a ReadRel over a
+// NamedTable are supported.
 func planToSQL(plan *substraitpb.Plan) (string, error) {
 	if len(plan.GetParameterBindings()) > 0 {
 		return "", substraitUnsupported("parameter bindings")
@@ -351,6 +355,8 @@ func (t *substraitTranslator) relToQuery(rel *substraitpb.Rel) (*selectQuery, er
 		return t.fetchRelToQuery(r.Fetch)
 	case *substraitpb.Rel_Sort:
 		return t.sortRelToQuery(r.Sort)
+	case *substraitpb.Rel_Project:
+		return t.projectRelToQuery(r.Project)
 	default:
 		return nil, substraitUnsupported("relation type %T", rel.GetRelType())
 	}
@@ -444,6 +450,46 @@ func (t *substraitTranslator) fetchRelToQuery(fetch *substraitpb.FetchRel) (*sel
 	return q, applyEmit(q, fetch.GetCommon())
 }
 
+func (t *substraitTranslator) projectRelToQuery(project *substraitpb.ProjectRel) (*selectQuery, error) {
+	if project.GetAdvancedExtension().GetEnhancement() != nil {
+		return nil, substraitUnsupported("ProjectRel advanced extension enhancements")
+	}
+	if len(project.GetExpressions()) == 0 {
+		return nil, substraitInvalid("ProjectRel has no expressions")
+	}
+	q, err := t.relToQuery(project.GetInput())
+	if err != nil {
+		return nil, err
+	}
+	// Expressions are added to the select list, so filters and sorts above
+	// them use them directly. They can't reference each other.
+	input, qualified := q.columns, q.qualifiedColumns()
+	columns := slices.Clone(input)
+	for _, e := range project.GetExpressions() {
+		// A column stays as it is, so MySQL reports its original type
+		if selection := e.GetSelection(); selection != nil {
+			col, err := fieldReferenceColumn(selection, input)
+			if err != nil {
+				return nil, err
+			}
+			columns = append(columns, col)
+			continue
+		}
+		col, err := t.exprToSQL(e, input)
+		if err != nil {
+			return nil, err
+		}
+		qualifiedCol, err := t.exprToSQL(e, qualified)
+		if err != nil {
+			return nil, err
+		}
+		col.qualified = qualifiedCol.sql
+		columns = append(columns, col)
+	}
+	q.columns = columns
+	return q, applyEmit(q, project.GetCommon())
+}
+
 func (t *substraitTranslator) sortRelToQuery(sort *substraitpb.SortRel) (*selectQuery, error) {
 	if sort.GetAdvancedExtension().GetEnhancement() != nil {
 		return nil, substraitUnsupported("SortRel advanced extension enhancements")
@@ -478,7 +524,8 @@ func (t *substraitTranslator) sortRelToQuery(sort *substraitpb.SortRel) (*select
 
 // sortFieldToKey translates a sort field. It returns false for a constant
 // key, which doesn't affect the order, and which MySQL would read as a column
-// position if it's an integer.
+// position if it's an integer. MariaDB also reads boolean constants as
+// column positions, e.g. NOT FALSE as 1.
 func (t *substraitTranslator) sortFieldToKey(field *substraitpb.SortField, input []sqlExpr) (sortKey, bool, error) {
 	if field.GetExpr() == nil {
 		return sortKey{}, false, substraitInvalid("sort field has no expression")
@@ -515,13 +562,7 @@ func (t *substraitTranslator) sortFieldToKey(field *substraitpb.SortField, input
 	if !isComparableType(expr.typ) {
 		return sortKey{}, false, substraitUnsupported("sorting by type %T", expr.typ.GetKind())
 	}
-	// MariaDB reads TRUE and FALSE in ORDER BY as column positions 1 and 0,
-	// even in parentheses. They come from boolean literals, and from and()
-	// and or() with no arguments or a single literal argument.
-	if sql := strings.Trim(expr.sql, "()"); sql == "TRUE" || sql == "FALSE" {
-		return sortKey{}, false, substraitUnsupported("constant boolean sort keys")
-	}
-	if field.GetExpr().GetLiteral() != nil {
+	if expr.constant {
 		return sortKey{}, false, nil
 	}
 	key.expr = expr.sql
@@ -804,7 +845,9 @@ func (t *substraitTranslator) exprToSQL(e *substraitpb.Expression, input []sqlEx
 	case *substraitpb.Expression_Selection:
 		return fieldReferenceToSQL(e.Selection, input)
 	case *substraitpb.Expression_Literal_:
-		return literalToSQL(e.Literal)
+		lit, err := literalToSQL(e.Literal)
+		lit.constant = true
+		return lit, err
 	case *substraitpb.Expression_ScalarFunction_:
 		return t.scalarFunctionToSQL(e.ScalarFunction, input)
 	case nil:
@@ -815,7 +858,22 @@ func (t *substraitTranslator) exprToSQL(e *substraitpb.Expression, input []sqlEx
 	}
 }
 
+// fieldReferenceToSQL translates a field reference used in an expression.
+// Boolean columns are usually TINYINT(1) columns, which can hold other values
+// than 0 and 1, and are compared as booleans.
 func fieldReferenceToSQL(ref *substraitpb.Expression_FieldReference, input []sqlExpr) (sqlExpr, error) {
+	col, err := fieldReferenceColumn(ref, input)
+	if err != nil {
+		return sqlExpr{}, err
+	}
+	if col.column != "" && col.typ.GetBool() != nil {
+		return sqlExpr{sql: "(" + col.sql + " <> 0)", typ: col.typ}, nil
+	}
+	return col, nil
+}
+
+// fieldReferenceColumn returns the column a field reference points to.
+func fieldReferenceColumn(ref *substraitpb.Expression_FieldReference, input []sqlExpr) (sqlExpr, error) {
 	if ref.GetRootReference() == nil {
 		return sqlExpr{}, substraitUnsupported("field references other than root references")
 	}
@@ -846,30 +904,30 @@ func literalToSQL(lit *substraitpb.Expression_Literal) (sqlExpr, error) {
 	switch l := lit.GetLiteralType().(type) {
 	case *substraitpb.Expression_Literal_Boolean:
 		if l.Boolean {
-			return sqlExpr{sql: "TRUE", typ: boolType, notNull: true}, nil
+			return sqlExpr{sql: "TRUE", typ: boolType}, nil
 		}
-		return sqlExpr{sql: "FALSE", typ: boolType, notNull: true}, nil
+		return sqlExpr{sql: "FALSE", typ: boolType}, nil
 	case *substraitpb.Expression_Literal_I8:
 		// I8 and I16 literals are stored as int32
 		if l.I8 < math.MinInt8 || l.I8 > math.MaxInt8 {
 			return sqlExpr{}, substraitInvalid("i8 literal %d out of range", l.I8)
 		}
-		return sqlExpr{sql: intLiteralToSQL(int64(l.I8)), typ: i8Type, notNull: true}, nil
+		return sqlExpr{sql: intLiteralToSQL(int64(l.I8)), typ: i8Type}, nil
 	case *substraitpb.Expression_Literal_I16:
 		if l.I16 < math.MinInt16 || l.I16 > math.MaxInt16 {
 			return sqlExpr{}, substraitInvalid("i16 literal %d out of range", l.I16)
 		}
-		return sqlExpr{sql: intLiteralToSQL(int64(l.I16)), typ: i16Type, notNull: true}, nil
+		return sqlExpr{sql: intLiteralToSQL(int64(l.I16)), typ: i16Type}, nil
 	case *substraitpb.Expression_Literal_I32:
-		return sqlExpr{sql: intLiteralToSQL(int64(l.I32)), typ: i32Type, notNull: true}, nil
+		return sqlExpr{sql: intLiteralToSQL(int64(l.I32)), typ: i32Type}, nil
 	case *substraitpb.Expression_Literal_I64:
-		return sqlExpr{sql: intLiteralToSQL(l.I64), typ: i64Type, notNull: true}, nil
+		return sqlExpr{sql: intLiteralToSQL(l.I64), typ: i64Type}, nil
 	case *substraitpb.Expression_Literal_Fp32:
 		s, err := floatLiteralToSQL(float64(l.Fp32))
-		return sqlExpr{sql: s, typ: fp32Type, notNull: true}, err
+		return sqlExpr{sql: s, typ: fp32Type}, err
 	case *substraitpb.Expression_Literal_Fp64:
 		s, err := floatLiteralToSQL(l.Fp64)
-		return sqlExpr{sql: s, typ: fp64Type, notNull: true}, err
+		return sqlExpr{sql: s, typ: fp64Type}, err
 	case *substraitpb.Expression_Literal_Decimal_:
 		sql, err := decimalLiteralToSQL(l.Decimal)
 		if err != nil {
@@ -879,13 +937,13 @@ func literalToSQL(lit *substraitpb.Expression_Literal) (sqlExpr, error) {
 			Precision: l.Decimal.GetPrecision(),
 			Scale:     l.Decimal.GetScale(),
 		}}}
-		return sqlExpr{sql: sql, typ: typ, notNull: true}, nil
+		return sqlExpr{sql: sql, typ: typ}, nil
 	case *substraitpb.Expression_Literal_Date:
 		if l.Date < minDateLiteral || l.Date > maxDateLiteral {
 			return sqlExpr{}, substraitUnsupported("date literals outside MySQL's range 1000-01-01 to 9999-12-31")
 		}
 		date := time.Unix(int64(l.Date)*86400, 0).UTC().Format(time.DateOnly)
-		return sqlExpr{sql: "DATE '" + date + "'", typ: dateType, notNull: true}, nil
+		return sqlExpr{sql: "DATE '" + date + "'", typ: dateType}, nil
 	case *substraitpb.Expression_Literal_Null:
 		if l.Null.GetKind() == nil {
 			return sqlExpr{}, substraitInvalid("null literal has no type")
@@ -1059,6 +1117,7 @@ func (t *substraitTranslator) scalarFunctionToSQL(fn *substraitpb.Expression_Sca
 	}
 
 	args := make([]sqlExpr, len(fn.GetArguments()))
+	constant := true
 	for i, arg := range fn.GetArguments() {
 		value := arg.GetValue()
 		if value == nil {
@@ -1068,6 +1127,7 @@ func (t *substraitTranslator) scalarFunctionToSQL(fn *substraitpb.Expression_Sca
 		if args[i], err = t.exprToSQL(value, input); err != nil {
 			return sqlExpr{}, err
 		}
+		constant = constant && args[i].constant
 	}
 
 	sql, err := functionToSQL(decl, args)
@@ -1081,7 +1141,7 @@ func (t *substraitTranslator) scalarFunctionToSQL(fn *substraitpb.Expression_Sca
 	if err := checkSupportedType(fn.GetOutputType()); err != nil {
 		return sqlExpr{}, err
 	}
-	return sqlExpr{sql: sql, typ: fn.GetOutputType()}, nil
+	return sqlExpr{sql: sql, typ: fn.GetOutputType(), constant: constant}, nil
 }
 
 // isNullToSQL tests whether expr is NULL. IS NULL isn't used, since it also
@@ -1145,15 +1205,7 @@ func functionToSQL(decl extensionFunction, args []sqlExpr) (string, error) {
 			if err := checkComparable(decl.name, args); err != nil {
 				return "", err
 			}
-			sql := "(" + args[0].sql + " BETWEEN " + args[1].sql + " AND " + args[2].sql + ")"
-			if args[1].notNull && args[2].notNull {
-				return sql, nil
-			}
-			// Substrait's between is NULL if a bound is NULL, while MySQL's
-			// BETWEEN is FALSE if the comparison with the other bound is,
-			// e.g. 1 BETWEEN NULL AND 0. Plain BETWEEN is kept for non-null
-			// bounds, since MySQL can use it for index range scans.
-			return "(CASE WHEN " + isNullToSQL(args[1].sql) + " OR " + isNullToSQL(args[2].sql) + " THEN NULL ELSE " + sql + " END)", nil
+			return "(" + args[0].sql + " BETWEEN " + args[1].sql + " AND " + args[2].sql + ")", nil
 		}
 	case urnFunctionsBoolean:
 		switch decl.name {
