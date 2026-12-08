@@ -92,6 +92,7 @@ func parseZeroDatetimeBehavior(value string, errorHelper *driverbase.ErrorHelper
 // MySQLTypeConverter provides MySQL-specific type conversion enhancements
 type mySQLTypeConverter struct {
 	sqlwrapper.DefaultTypeConverter
+
 	zeroDatetimeBehavior zeroDatetimeBehavior
 }
 
@@ -500,6 +501,7 @@ func (f *mysqlConnectionFactory) CreateStatement(stmt *sqlwrapper.StatementImplB
 
 type mysqlDatabase struct {
 	*sqlwrapper.DatabaseImplBase
+
 	vendor               string
 	zeroDatetimeBehavior zeroDatetimeBehavior
 }
@@ -546,6 +548,7 @@ func (db *mysqlDatabase) SetOption(ctx context.Context, key, value string) error
 
 type mysqlStatement struct {
 	*sqlwrapper.StatementImplBase
+
 	zeroDatetimeBehavior zeroDatetimeBehavior
 }
 

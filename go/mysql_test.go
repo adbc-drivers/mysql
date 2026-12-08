@@ -712,6 +712,7 @@ func (s *MySQLTests) TestSelect() {
 
 type MySQLTestSuite struct {
 	suite.Suite
+
 	dsn    string
 	mem    *memory.CheckedAllocator
 	ctx    context.Context
