@@ -291,6 +291,64 @@ func (s *MySQLTestSuite) TestSubstraitFilter() {
 			expected: []int64{2, 4, 5},
 		},
 		{
+			name: "in_list",
+			cond: func(b builders) expr.Expression {
+				return &expr.SingularOrList{Value: b.col(0), Options: []expr.Expression{
+					expr.NewPrimitiveLiteral(int64(1), false), expr.NewPrimitiveLiteral(int64(3), false), expr.NewPrimitiveLiteral(int64(9), false),
+				}}
+			},
+			expected: []int64{1, 3},
+		},
+		{
+			name: "date_in_list",
+			cond: func(b builders) expr.Expression {
+				return &expr.SingularOrList{Value: b.col(3), Options: []expr.Expression{date("2024-01-01"), date("2025-01-01")}}
+			},
+			expected: []int64{1, 5},
+		},
+		{
+			// A NULL option makes every value that matches no other option
+			// NULL, so the negation drops every row
+			name: "not_in_list_with_null",
+			cond: func(b builders) expr.Expression {
+				return b.fn(boolean, "not", &expr.SingularOrList{Value: b.col(2), Options: []expr.Expression{
+					expr.NewPrimitiveLiteral(float32(0.1), false), expr.NewNullLiteral(&types.Float32Type{Nullability: types.NullabilityNullable}),
+				}})
+			},
+			expected: []int64{},
+		},
+		{
+			// An empty list matches no rows, even NULL ones
+			name: "not_in_empty_list",
+			cond: func(b builders) expr.Expression {
+				return b.fn(boolean, "not", &expr.SingularOrList{Value: b.col(2)})
+			},
+			expected: []int64{1, 2, 3, 4, 5},
+		},
+		{
+			name: "multi_in_list",
+			cond: func(b builders) expr.Expression {
+				return &expr.MultiOrList{Value: []expr.Expression{b.col(0), b.col(3)}, Options: [][]expr.Expression{
+					{expr.NewPrimitiveLiteral(int64(1), false), date("2024-01-01")},
+					{expr.NewPrimitiveLiteral(int64(2), false), date("2025-01-01")},
+				}}
+			},
+			expected: []int64{1},
+		},
+		{
+			// Row 3 compares (3, NULL) with (3, NULL), which is NULL, so the
+			// negation drops it too
+			name: "not_multi_in_list_with_null",
+			cond: func(b builders) expr.Expression {
+				return b.fn(boolean, "not", &expr.MultiOrList{Value: []expr.Expression{b.col(0), b.col(3)}, Options: [][]expr.Expression{
+					{expr.NewPrimitiveLiteral(int64(1), false), date("2024-01-01")},
+					{expr.NewPrimitiveLiteral(int64(2), false), date("2025-01-01")},
+					{expr.NewPrimitiveLiteral(int64(3), false), expr.NewNullLiteral(&types.DateType{Nullability: types.NullabilityNullable})},
+				}})
+			},
+			expected: []int64{2, 4, 5},
+		},
+		{
 			name: "read_filter",
 			cond: func(b builders) expr.Expression {
 				return b.fn(cmp, "lte", b.col(0), expr.NewPrimitiveLiteral(int64(2), false))

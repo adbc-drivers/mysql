@@ -877,6 +877,10 @@ func (t *substraitTranslator) exprToSQL(e *substraitpb.Expression, input []sqlEx
 		return lit, err
 	case *substraitpb.Expression_ScalarFunction_:
 		return t.scalarFunctionToSQL(e.ScalarFunction, input)
+	case *substraitpb.Expression_SingularOrList_:
+		return t.singularOrListToSQL(e.SingularOrList, input)
+	case *substraitpb.Expression_MultiOrList_:
+		return t.multiOrListToSQL(e.MultiOrList, input)
 	case nil:
 		// Also covers expression types added in newer Substrait versions
 		return sqlExpr{}, substraitUnsupported("expression without a known type")
@@ -1053,17 +1057,18 @@ func decimalLiteralToSQL(lit *substraitpb.Expression_Literal_Decimal) (string, e
 }
 
 // checkComparable checks that comparison operands have the same type, and
-// that it is one MySQL compares the way Substrait does.
-func checkComparable(name string, args []sqlExpr) error {
+// that it is one MySQL compares the way Substrait does. what names the
+// comparison in errors, such as "function equal".
+func checkComparable(what string, args []sqlExpr) error {
 	// Mismatched types make the plan invalid, whether or not the types are
 	// supported
 	for _, arg := range args[1:] {
 		if !sameType(arg.typ, args[0].typ) {
-			return substraitInvalid("function %s has arguments of different types", name)
+			return substraitInvalid("%s compares values of different types", what)
 		}
 	}
 	if !isComparableType(args[0].typ) {
-		return substraitUnsupported("comparisons of type %T (%s)", args[0].typ.GetKind(), name)
+		return substraitUnsupported("comparisons of type %T (%s)", args[0].typ.GetKind(), what)
 	}
 	return nil
 }
@@ -1171,6 +1176,115 @@ func (t *substraitTranslator) scalarFunctionToSQL(fn *substraitpb.Expression_Sca
 	return sqlExpr{sql: sql, typ: fn.GetOutputType(), constant: constant}, nil
 }
 
+// exprsToSQL translates a list of expressions, and reports whether they are
+// all constant.
+func (t *substraitTranslator) exprsToSQL(exprs []*substraitpb.Expression, input []sqlExpr) ([]sqlExpr, bool, error) {
+	out := make([]sqlExpr, len(exprs))
+	constant := true
+	for i, e := range exprs {
+		var err error
+		if out[i], err = t.exprToSQL(e, input); err != nil {
+			return nil, false, err
+		}
+		constant = constant && out[i].constant
+	}
+	return out, constant, nil
+}
+
+// singularOrListToSQL translates value = option1 OR value = option2 OR ...
+// into IN, which has the same result, including for NULLs.
+func (t *substraitTranslator) singularOrListToSQL(list *substraitpb.Expression_SingularOrList, input []sqlExpr) (sqlExpr, error) {
+	if list.GetValue() == nil {
+		return sqlExpr{}, substraitInvalid("IN list without a value")
+	}
+	value, err := t.exprToSQL(list.GetValue(), input)
+	if err != nil {
+		return sqlExpr{}, err
+	}
+	options, constant, err := t.exprsToSQL(list.GetOptions(), input)
+	if err != nil {
+		return sqlExpr{}, err
+	}
+	if err := checkComparable("IN list", append([]sqlExpr{value}, options...)); err != nil {
+		return sqlExpr{}, err
+	}
+	if len(options) == 0 {
+		// An empty OR, which MySQL can't write as IN ()
+		return sqlExpr{sql: "FALSE", typ: boolType, constant: true}, nil
+	}
+	parts := make([]string, len(options))
+	for i, option := range options {
+		parts[i] = option.sql
+	}
+	return sqlExpr{
+		sql:      "(" + value.sql + " IN (" + strings.Join(parts, ", ") + "))",
+		typ:      boolType,
+		constant: constant && value.constant,
+	}, nil
+}
+
+// multiOrListToSQL translates a multi-value IN list into a row constructor
+// IN list. MySQL compares rows field by field, combining the results with
+// AND, as Substrait does.
+func (t *substraitTranslator) multiOrListToSQL(list *substraitpb.Expression_MultiOrList, input []sqlExpr) (sqlExpr, error) {
+	if len(list.GetValue()) == 0 {
+		return sqlExpr{}, substraitInvalid("multi-value IN list without values")
+	}
+	values, constant, err := t.exprsToSQL(list.GetValue(), input)
+	if err != nil {
+		return sqlExpr{}, err
+	}
+	// columns[j] holds the j-th value followed by the j-th field of each
+	// option, which must all have the same type
+	columns := make([][]sqlExpr, len(values))
+	for j, value := range values {
+		columns[j] = []sqlExpr{value}
+	}
+	records := make([]string, len(list.GetOptions()))
+	for i, record := range list.GetOptions() {
+		if len(record.GetFields()) != len(values) {
+			return sqlExpr{}, substraitInvalid("multi-value IN list option %d has %d fields, expected %d", i, len(record.GetFields()), len(values))
+		}
+		fields, fieldsConstant, err := t.exprsToSQL(record.GetFields(), input)
+		if err != nil {
+			return sqlExpr{}, err
+		}
+		constant = constant && fieldsConstant
+		parts := make([]string, len(fields))
+		for j, field := range fields {
+			columns[j] = append(columns[j], field)
+			parts[j] = field.sql
+		}
+		records[i] = rowToSQL(parts)
+	}
+	for _, column := range columns {
+		if err := checkComparable("IN list", column); err != nil {
+			return sqlExpr{}, err
+		}
+	}
+	if len(records) == 0 {
+		return sqlExpr{sql: "FALSE", typ: boolType, constant: true}, nil
+	}
+	parts := make([]string, len(values))
+	for i, value := range values {
+		parts[i] = value.sql
+	}
+	return sqlExpr{
+		sql:      "(" + rowToSQL(parts) + " IN (" + strings.Join(records, ", ") + "))",
+		typ:      boolType,
+		constant: constant,
+	}, nil
+}
+
+// rowToSQL writes a row constructor. A single field is written as is, since
+// MySQL reads (x) as x anyway.
+func rowToSQL(fields []string) string {
+	if len(fields) == 1 {
+		return fields[0]
+	}
+	return "ROW(" + strings.Join(fields, ", ") + ")"
+}
+
 // isNullToSQL tests whether expr is NULL. IS NULL isn't used, since it also
 // matches zero dates in NOT NULL DATE and DATETIME columns, and, with
 // sql_auto_is_null, the last inserted AUTO_INCREMENT row.
@@ -1192,7 +1306,7 @@ func functionToSQL(decl extensionFunction, args []sqlExpr) (string, error) {
 			if err := arity(2); err != nil {
 				return "", err
 			}
-			if err := checkComparable(decl.name, args); err != nil {
+			if err := checkComparable("function "+decl.name, args); err != nil {
 				return "", err
 			}
 			return "(" + args[0].sql + " " + op + " " + args[1].sql + ")", nil
@@ -1221,7 +1335,7 @@ func functionToSQL(decl extensionFunction, args []sqlExpr) (string, error) {
 			if err := arity(2); err != nil {
 				return "", err
 			}
-			if err := checkComparable(decl.name, args); err != nil {
+			if err := checkComparable("function "+decl.name, args); err != nil {
 				return "", err
 			}
 			return "(NOT (" + args[0].sql + " <=> " + args[1].sql + "))", nil
@@ -1229,7 +1343,7 @@ func functionToSQL(decl extensionFunction, args []sqlExpr) (string, error) {
 			if err := arity(3); err != nil {
 				return "", err
 			}
-			if err := checkComparable(decl.name, args); err != nil {
+			if err := checkComparable("function "+decl.name, args); err != nil {
 				return "", err
 			}
 			return "(" + args[0].sql + " BETWEEN " + args[1].sql + " AND " + args[2].sql + ")", nil

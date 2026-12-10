@@ -610,6 +610,52 @@ func TestSubstraitFilterSQL(t *testing.T) {
 			expected: "SELECT `id` AS `id` FROM `t` WHERE FALSE",
 		},
 		{
+			name: "in_list",
+			cond: func(f filterBuilders) expr.Expression {
+				return &expr.SingularOrList{Value: f.col(0), Options: []expr.Expression{lit(int64(1)), f.col(0), lit(int64(-3))}}
+			},
+			expected: "SELECT `id` AS `id` FROM `t` WHERE (`id` IN (1, `id`, (-3)))",
+		},
+		{
+			name: "in_list_of_constants",
+			cond: func(f filterBuilders) expr.Expression {
+				return &expr.SingularOrList{Value: lit(1.5), Options: []expr.Expression{lit(2.5)}}
+			},
+			expected: "SELECT `id` AS `id` FROM `t` WHERE (1.5e+00 IN (2.5e+00))",
+		},
+		{
+			// MySQL has no IN (), and an empty OR is FALSE
+			name: "empty_in_list",
+			cond: func(f filterBuilders) expr.Expression {
+				return f.fn(urnBoolean, "not", &expr.SingularOrList{Value: f.col(0)})
+			},
+			expected: "SELECT `id` AS `id` FROM `t` WHERE (NOT FALSE)",
+		},
+		{
+			name: "multi_in_list",
+			cond: func(f filterBuilders) expr.Expression {
+				return &expr.MultiOrList{Value: []expr.Expression{f.col(0), f.col(2)}, Options: [][]expr.Expression{
+					{lit(int64(1)), lit(1.5)},
+					{lit(int64(2)), f.col(2)},
+				}}
+			},
+			expected: "SELECT `id` AS `id` FROM `t` WHERE (ROW(`id`, `weird``col`) IN (ROW(1, 1.5e+00), ROW(2, `weird``col`)))",
+		},
+		{
+			name: "multi_in_list_of_one_field",
+			cond: func(f filterBuilders) expr.Expression {
+				return &expr.MultiOrList{Value: []expr.Expression{f.col(0)}, Options: [][]expr.Expression{{lit(int64(1))}, {lit(int64(2))}}}
+			},
+			expected: "SELECT `id` AS `id` FROM `t` WHERE (`id` IN (1, 2))",
+		},
+		{
+			name: "empty_multi_in_list",
+			cond: func(f filterBuilders) expr.Expression {
+				return &expr.MultiOrList{Value: []expr.Expression{f.col(0), f.col(2)}}
+			},
+			expected: "SELECT `id` AS `id` FROM `t` WHERE FALSE",
+		},
+		{
 			// The second filter's field reference points into the first
 			// filter's emitted columns
 			name: "stacked_filters_with_emit",
@@ -716,6 +762,78 @@ func TestSubstraitFilterErrors(t *testing.T) {
 			adjust: func(p *substraitpb.Plan) {
 				arg(p, 1).GetLiteral().LiteralType = &substraitpb.Expression_Literal_I32{I32: 1}
 			},
+		},
+		{
+			name: "in_list_without_value",
+			cond: func(f filterBuilders) expr.Expression {
+				return &expr.SingularOrList{Value: f.col(0), Options: []expr.Expression{lit(int64(1))}}
+			},
+			adjust: func(p *substraitpb.Plan) { condition(p).GetSingularOrList().Value = nil },
+		},
+		{
+			name: "string_in_list",
+			cond: func(f filterBuilders) expr.Expression {
+				return &expr.SingularOrList{Value: f.col(1), Options: []expr.Expression{f.col(1)}}
+			},
+			unsupported: true,
+		},
+		{
+			// Types are checked even without options
+			name: "string_in_empty_list",
+			cond: func(f filterBuilders) expr.Expression {
+				return &expr.SingularOrList{Value: f.col(1)}
+			},
+			unsupported: true,
+		},
+		{
+			name: "in_list_mismatched_types",
+			cond: func(f filterBuilders) expr.Expression {
+				return &expr.SingularOrList{Value: f.col(0), Options: []expr.Expression{lit(int64(1)), lit(int32(2))}}
+			},
+		},
+		{
+			name: "multi_in_list_without_values",
+			cond: func(f filterBuilders) expr.Expression {
+				return &expr.MultiOrList{Value: []expr.Expression{f.col(0)}, Options: [][]expr.Expression{{lit(int64(1))}}}
+			},
+			adjust: func(p *substraitpb.Plan) { condition(p).GetMultiOrList().Value = nil },
+		},
+		{
+			name: "multi_in_list_wrong_field_count",
+			cond: func(f filterBuilders) expr.Expression {
+				return &expr.MultiOrList{Value: []expr.Expression{f.col(0), f.col(2)}, Options: [][]expr.Expression{{lit(int64(1))}}}
+			},
+		},
+		{
+			name: "multi_in_list_mismatched_types",
+			cond: func(f filterBuilders) expr.Expression {
+				return &expr.MultiOrList{Value: []expr.Expression{f.col(0), f.col(2)}, Options: [][]expr.Expression{{lit(int64(1)), lit(int64(2))}}}
+			},
+		},
+		{
+			// Mismatched types make the plan invalid, even if one of them is
+			// unsupported
+			name: "multi_in_list_string_mismatched_types",
+			cond: func(f filterBuilders) expr.Expression {
+				return &expr.MultiOrList{Value: []expr.Expression{f.col(1)}, Options: [][]expr.Expression{{lit(int64(1))}}}
+			},
+		},
+		{
+			name: "string_multi_in_list",
+			cond: func(f filterBuilders) expr.Expression {
+				return &expr.MultiOrList{Value: []expr.Expression{f.col(0), f.col(1)}}
+			},
+			unsupported: true,
+		},
+		{
+			name: "multi_in_list_unsupported_option",
+			cond: func(f filterBuilders) expr.Expression {
+				return &expr.MultiOrList{Value: []expr.Expression{f.col(0)}, Options: [][]expr.Expression{{lit(int64(1))}}}
+			},
+			adjust: func(p *substraitpb.Plan) {
+				condition(p).GetMultiOrList().Options[0].Fields[0] = &substraitpb.Expression{}
+			},
+			unsupported: true,
 		},
 		{
 			// A string column compared with an integer is malformed, not
@@ -913,11 +1031,14 @@ func TestSubstraitFilterErrors(t *testing.T) {
 			unsupported: true,
 		},
 		{
-			name: "in_list",
+			name: "if_then",
 			cond: eq,
 			adjust: func(p *substraitpb.Plan) {
-				filterInput(p).Condition = &substraitpb.Expression{RexType: &substraitpb.Expression_SingularOrList_{
-					SingularOrList: &substraitpb.Expression_SingularOrList{Value: arg(p, 0), Options: []*substraitpb.Expression{arg(p, 1)}},
+				filterInput(p).Condition = &substraitpb.Expression{RexType: &substraitpb.Expression_IfThen_{
+					IfThen: &substraitpb.Expression_IfThen{
+						Ifs:  []*substraitpb.Expression_IfThen_IfClause{{If: condition(p), Then: condition(p)}},
+						Else: condition(p),
+					},
 				}}
 			},
 			unsupported: true,
@@ -1942,6 +2063,14 @@ func TestSubstraitProjectSQL(t *testing.T) {
 			},
 			names:    []string{"a", "b", "c", "d"},
 			expected: "SELECT `id` AS `a`, `name` AS `b`, `weird``col` AS `c`, (`id` > 5) AS `d` FROM `t`",
+		},
+		{
+			name: "in_list",
+			build: project(func(f filterBuilders) []expr.Expression {
+				return []expr.Expression{&expr.SingularOrList{Value: f.col(0), Options: []expr.Expression{lit(int64(1)), lit(int64(2))}}}
+			}),
+			names:    []string{"a"},
+			expected: "SELECT (`id` IN (1, 2)) AS `a` FROM `t`",
 		},
 		{
 			name: "literals",

@@ -142,7 +142,7 @@ In addition, the following restrictions apply, which a dialect can't express:
 - Output column names must be unique, ignoring case.
 - Types can't have type variations.
 - Only `boolean`, `i8`, `i16`, `i32`, `i64`, `fp32` and `fp64` (except infinity and NaN), `decimal` and `date` (from 1000-01-01 to 9999-12-31) values can be literals. Null literals can have any supported type.
-- Comparisons are supported for booleans, integers, floating point numbers, decimals, dates and timestamps, and both sides must have the same type, including decimal precision and scale and timestamp precision.
+- Comparisons and IN lists (`SingularOrList` and `MultiOrList`) are supported for booleans, integers, floating point numbers, decimals, dates and timestamps, and the values compared must have the same type, including decimal precision and scale and timestamp precision.
 - Sort keys must have one of the types supported in comparisons. Sorts can't use the `CLUSTERED` direction or a comparison function.
 
 Results are those of the generated SQL query, with the types MySQL reports for it, which may differ from the types in the plan. For example, a boolean expression comes back as an integer.
