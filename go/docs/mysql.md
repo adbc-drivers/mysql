@@ -137,7 +137,7 @@ The driver accepts Substrait plans via `AdbcStatementSetSubstraitPlan` by transl
 
 In addition, the following restrictions apply, which a dialect can't express:
 
-- A plan is a `RelRoot` over any combination of `FilterRel`s, `FetchRel`s, `SortRel`s and `ProjectRel`s over a `ReadRel` over a `NamedTable`, whose name is either `[table]` (resolved against the current database) or `[database, table]`. The `ReadRel` can't have a projection. Its `best_effort_filter` is applied in full if all of it is supported, and ignored otherwise.
+- A plan is a `RelRoot` over any combination of `FilterRel`s, `FetchRel`s, `SortRel`s and `ProjectRel`s over a `ReadRel` over a `NamedTable`, whose name is either `[table]` (resolved against the current database) or `[database, table]`. The `ReadRel`'s projection must select at least one column, and only top-level columns. Its `best_effort_filter` is applied in full if all of it is supported, and ignored otherwise.
 - A `FetchRel`'s offset and count must be integer literals (or null).
 - Output column names must be unique, ignoring case.
 - Types can't have type variations.
