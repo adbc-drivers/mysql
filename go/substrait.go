@@ -363,9 +363,6 @@ func (t *substraitTranslator) relToQuery(rel *substraitpb.Rel) (*selectQuery, er
 }
 
 func (t *substraitTranslator) readRelToQuery(read *substraitpb.ReadRel) (*selectQuery, error) {
-	if read.GetProjection() != nil {
-		return nil, substraitUnsupported("ReadRel projection")
-	}
 	if read.GetAdvancedExtension().GetEnhancement() != nil {
 		return nil, substraitUnsupported("ReadRel advanced extension enhancements")
 	}
@@ -387,8 +384,8 @@ func (t *substraitTranslator) readRelToQuery(read *substraitpb.ReadRel) (*select
 	}
 	q := newSelectQuery(namedTable.GetNames(), columns)
 
-	// Both filters reference the base schema, so they are added before emit
-	// is applied
+	// Both filters reference the base schema, so they are added before the
+	// projection and emit are applied
 	if filter := read.GetFilter(); filter != nil {
 		if err := t.addFilter(q, filter); err != nil {
 			return nil, err
@@ -402,7 +399,37 @@ func (t *substraitTranslator) readRelToQuery(read *substraitpb.ReadRel) (*select
 			return nil, err
 		}
 	}
+	if err := applyReadProjection(q, read.GetProjection()); err != nil {
+		return nil, err
+	}
 	return q, applyEmit(q, read.GetCommon())
+}
+
+// applyReadProjection keeps the base schema columns a ReadRel's projection
+// selects, in the order of its items. A projection without a select keeps all
+// of them. maintain_singular_struct doesn't matter, since the selected
+// columns are always top-level fields of a row.
+func applyReadProjection(q *selectQuery, projection *substraitpb.Expression_MaskExpression) error {
+	if projection.GetSelect() == nil {
+		return nil
+	}
+	items := projection.GetSelect().GetStructItems()
+	if len(items) == 0 {
+		return substraitUnsupported("ReadRel projection without columns")
+	}
+	columns := make([]sqlExpr, len(items))
+	for i, item := range items {
+		if item.GetChild() != nil {
+			return substraitUnsupported("ReadRel projection of nested fields")
+		}
+		field := item.GetField()
+		if field < 0 || int(field) >= len(q.columns) {
+			return substraitInvalid("ReadRel projection field %d out of range [0, %d)", field, len(q.columns))
+		}
+		columns[i] = q.columns[field]
+	}
+	q.columns = columns
+	return nil
 }
 
 func (t *substraitTranslator) filterRelToQuery(filter *substraitpb.FilterRel) (*selectQuery, error) {

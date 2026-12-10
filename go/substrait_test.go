@@ -15,6 +15,7 @@
 package mysql
 
 import (
+	"fmt"
 	"math"
 	"os"
 	"strings"
@@ -193,13 +194,42 @@ func TestSubstraitErrors(t *testing.T) {
 			unsupported: true,
 		},
 		{
-			name: "projection",
+			name: "projection_without_columns",
 			plan: func() *substraitpb.Plan {
 				read := namedTableRead("t")
-				read.Projection = &substraitpb.Expression_MaskExpression{}
+				read.Projection = &substraitpb.Expression_MaskExpression{Select: &substraitpb.Expression_MaskExpression_StructSelect{StructItems: nil}}
+				return readPlan(read)
+			},
+			unsupported: true,
+		},
+		{
+			name: "projection_of_nested_field",
+			plan: func() *substraitpb.Plan {
+				read := namedTableRead("t")
+				read.Projection = &substraitpb.Expression_MaskExpression{Select: &substraitpb.Expression_MaskExpression_StructSelect{StructItems: []*substraitpb.Expression_MaskExpression_StructItem{{
+					Child: &substraitpb.Expression_MaskExpression_Select{Type: &substraitpb.Expression_MaskExpression_Select_Struct{
+						Struct: &substraitpb.Expression_MaskExpression_StructSelect{},
+					}},
+				}}}}
 				return readPlan(read, "id")
 			},
 			unsupported: true,
+		},
+		{
+			name: "projection_field_out_of_range",
+			plan: func() *substraitpb.Plan {
+				read := namedTableRead("t")
+				read.Projection = &substraitpb.Expression_MaskExpression{Select: &substraitpb.Expression_MaskExpression_StructSelect{StructItems: []*substraitpb.Expression_MaskExpression_StructItem{{Field: 1}}}}
+				return readPlan(read, "id")
+			},
+		},
+		{
+			name: "projection_negative_field",
+			plan: func() *substraitpb.Plan {
+				read := namedTableRead("t")
+				read.Projection = &substraitpb.Expression_MaskExpression{Select: &substraitpb.Expression_MaskExpression_StructSelect{StructItems: []*substraitpb.Expression_MaskExpression_StructItem{{Field: -1}}}}
+				return readPlan(read, "id")
+			},
 		},
 		{
 			name:        "three_part_name",
@@ -1717,6 +1747,169 @@ var boolBaseSchema = types.NamedStruct{
 			&types.BooleanType{Nullability: types.NullabilityNullable},
 		},
 	},
+}
+
+// projectedReadPlan builds a plan over a read of testBaseSchema that projects
+// fields. The builder doesn't account for projections, so build gets a read of
+// just the projected columns, and the base schema and projection are set
+// afterwards. readFilter, if set, is built against the base schema and becomes
+// the read's filter.
+func projectedReadPlan(t *testing.T, fields []int32, readFilter func(f filterBuilders) expr.Expression, build func(f filterBuilders) (plan.Rel, error), names ...string) *substraitpb.Plan {
+	t.Helper()
+	b := plan.NewBuilderDefault()
+	projected := types.NamedStruct{Struct: types.StructType{Nullability: types.NullabilityRequired}}
+	items := make([]*substraitpb.Expression_MaskExpression_StructItem, len(fields))
+	for i, field := range fields {
+		projected.Names = append(projected.Names, fmt.Sprintf("c%d", i))
+		projected.Struct.Types = append(projected.Struct.Types, testBaseSchema.Struct.Types[field])
+		items[i] = &substraitpb.Expression_MaskExpression_StructItem{Field: field}
+	}
+	var filter expr.Expression
+	if readFilter != nil {
+		filter = readFilter(filterBuilders{t: t, b: b, scan: b.NamedScan([]string{"t"}, testBaseSchema)})
+	}
+	rel, err := build(filterBuilders{t: t, b: b, scan: b.NamedScan([]string{"t"}, projected)})
+	require.NoError(t, err)
+	p, err := b.Plan(rel, names)
+	require.NoError(t, err)
+	pb, err := p.ToProto()
+	require.NoError(t, err)
+
+	read := pb.GetRelations()[0].GetRoot().GetInput()
+	for read.GetRead() == nil {
+		switch r := read.GetRelType().(type) {
+		case *substraitpb.Rel_Filter:
+			read = r.Filter.GetInput()
+		case *substraitpb.Rel_Fetch:
+			read = r.Fetch.GetInput()
+		case *substraitpb.Rel_Sort:
+			read = r.Sort.GetInput()
+		case *substraitpb.Rel_Project:
+			read = r.Project.GetInput()
+		default:
+			require.FailNowf(t, "unexpected relation", "%T", r)
+		}
+	}
+	read.GetRead().BaseSchema = testBaseSchema.ToProto()
+	read.GetRead().Projection = &substraitpb.Expression_MaskExpression{
+		Select: &substraitpb.Expression_MaskExpression_StructSelect{StructItems: items},
+	}
+	if filter != nil {
+		read.GetRead().Filter = filter.ToProto()
+	}
+	return pb
+}
+
+func TestSubstraitReadProjectionSQL(t *testing.T) {
+	scan := func(f filterBuilders) (plan.Rel, error) { return f.scan, nil }
+	for _, tc := range []struct {
+		name       string
+		fields     []int32
+		readFilter func(f filterBuilders) expr.Expression
+		build      func(f filterBuilders) (plan.Rel, error)
+		adjust     func(read *substraitpb.ReadRel)
+		names      []string
+		expected   string
+	}{
+		{
+			name:     "reordered_subset",
+			fields:   []int32{2, 0},
+			build:    scan,
+			names:    []string{"x", "y"},
+			expected: "SELECT `weird``col` AS `x`, `id` AS `y` FROM `t`",
+		},
+		{
+			name:     "repeated_column",
+			fields:   []int32{0, 0},
+			build:    scan,
+			names:    []string{"a", "b"},
+			expected: "SELECT `id` AS `a`, `id` AS `b` FROM `t`",
+		},
+		{
+			name:   "maintain_singular_struct",
+			fields: []int32{1},
+			build:  scan,
+			adjust: func(read *substraitpb.ReadRel) {
+				read.Projection.MaintainSingularStruct = true
+			},
+			names:    []string{"name"},
+			expected: "SELECT `name` AS `name` FROM `t`",
+		},
+		{
+			name:   "without_select",
+			fields: []int32{0, 1, 2},
+			build:  scan,
+			adjust: func(read *substraitpb.ReadRel) {
+				read.Projection.Select = nil
+			},
+			names:    []string{"a", "b", "c"},
+			expected: "SELECT `id` AS `a`, `name` AS `b`, `weird``col` AS `c` FROM `t`",
+		},
+		{
+			// The read's filter references the base schema
+			name:   "filter_on_unprojected_column",
+			fields: []int32{0},
+			readFilter: func(f filterBuilders) expr.Expression {
+				return f.fn(urnComparison, "gt", f.col(2), lit(1.5))
+			},
+			build:    scan,
+			names:    []string{"id"},
+			expected: "SELECT `id` AS `id` FROM `t` WHERE (`weird``col` > 1.5e+00)",
+		},
+		{
+			name:   "best_effort_filter_on_unprojected_column",
+			fields: []int32{0},
+			readFilter: func(f filterBuilders) expr.Expression {
+				return f.fn(urnComparison, "gt", f.col(2), lit(1.5))
+			},
+			build: scan,
+			adjust: func(read *substraitpb.ReadRel) {
+				read.BestEffortFilter, read.Filter = read.Filter, nil
+			},
+			names:    []string{"id"},
+			expected: "SELECT `id` AS `id` FROM `t` WHERE (`weird``col` > 1.5e+00)",
+		},
+		{
+			// Emit maps the projected columns
+			name:     "emit",
+			fields:   []int32{2, 0},
+			build:    func(f filterBuilders) (plan.Rel, error) { return f.scan.Remap(1) },
+			names:    []string{"id"},
+			expected: "SELECT `id` AS `id` FROM `t`",
+		},
+		{
+			// Relations above the read reference the projected columns
+			name:   "filter_and_project_over_projection",
+			fields: []int32{2, 0},
+			build: func(f filterBuilders) (plan.Rel, error) {
+				filter, err := f.b.Filter(f.scan, f.fn(urnComparison, "gt", f.col(1), lit(int64(5))))
+				if err != nil {
+					return nil, err
+				}
+				ref, err := f.b.RootFieldRef(filter, 0)
+				if err != nil {
+					return nil, err
+				}
+				p, err := f.b.Project(filter, f.fn(urnComparison, "lt", ref, lit(2.5)))
+				if err != nil {
+					return nil, err
+				}
+				return p.Remap(1, 2)
+			},
+			names:    []string{"id", "lt"},
+			expected: "SELECT `id` AS `id`, (`weird``col` < 2.5e+00) AS `lt` FROM `t` WHERE (`id` > 5)",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := projectedReadPlan(t, tc.fields, tc.readFilter, tc.build, tc.names...)
+			if tc.adjust != nil {
+				tc.adjust(p.GetRelations()[0].GetRoot().GetInput().GetRead())
+			}
+			query, err := planToSQL(p)
+			require.NoError(t, err)
+			assert.Equal(t, tc.expected, query)
+		})
+	}
 }
 
 func TestSubstraitProjectSQL(t *testing.T) {

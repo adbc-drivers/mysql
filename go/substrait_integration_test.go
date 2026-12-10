@@ -663,6 +663,133 @@ func (s *MySQLTestSuite) TestSubstraitSort() {
 	}
 }
 
+func (s *MySQLTestSuite) TestSubstraitReadProjection() {
+	for _, query := range []string{
+		"DROP TABLE IF EXISTS substrait_read_projection",
+		"CREATE TABLE substrait_read_projection (id BIGINT NOT NULL PRIMARY KEY, name VARCHAR(20), v BIGINT)",
+		"INSERT INTO substrait_read_projection VALUES (1, 'a', 10), (2, 'b', 20), (3, NULL, 30), (4, 'd', NULL)",
+	} {
+		s.Require().NoError(s.stmt.SetSqlQuery(s.ctx, query))
+		_, err := s.stmt.ExecuteUpdate(s.ctx)
+		s.Require().NoError(err)
+	}
+	defer func() {
+		s.NoError(s.stmt.SetSqlQuery(s.ctx, "DROP TABLE substrait_read_projection"))
+		_, err := s.stmt.ExecuteUpdate(s.ctx)
+		s.NoError(err)
+	}()
+
+	schema := types.NamedStruct{
+		Names: []string{"id", "name", "v"},
+		Struct: types.StructType{
+			Nullability: types.NullabilityRequired,
+			Types: []types.Type{
+				&types.Int64Type{Nullability: types.NullabilityRequired},
+				&types.StringType{Nullability: types.NullabilityNullable},
+				&types.Int64Type{Nullability: types.NullabilityNullable},
+			},
+		},
+	}
+	cmp := substraitext.SubstraitDefaultURNPrefix + "functions_comparison"
+
+	for _, tc := range []struct {
+		name   string
+		fields []int32
+		// filter is the read's filter, which references the base schema
+		filter func(b plan.Builder, base plan.Rel) expr.Expression
+		// sortBy is the projected column to sort by
+		sortBy   int32
+		names    []string
+		expected string
+	}{
+		{
+			name:     "reordered_subset",
+			fields:   []int32{2, 0},
+			sortBy:   1,
+			names:    []string{"v", "id"},
+			expected: "SELECT v, id FROM substrait_read_projection ORDER BY id",
+		},
+		{
+			name:   "filter_on_unprojected_column",
+			fields: []int32{0},
+			filter: func(b plan.Builder, base plan.Rel) expr.Expression {
+				ref, err := b.RootFieldRef(base, 2)
+				s.Require().NoError(err)
+				f, err := b.ScalarFn(cmp, "gt", nil, ref, expr.NewPrimitiveLiteral(int64(15), false))
+				s.Require().NoError(err)
+				return f
+			},
+			names:    []string{"id"},
+			expected: "SELECT id FROM substrait_read_projection WHERE v > 15 ORDER BY id",
+		},
+		{
+			name:     "string_column",
+			fields:   []int32{1, 0},
+			sortBy:   1,
+			names:    []string{"name", "id"},
+			expected: "SELECT name, id FROM substrait_read_projection ORDER BY id",
+		},
+	} {
+		s.Run(tc.name, func() {
+			// The builder doesn't account for projections, so the plan is built
+			// over a read of just the projected columns, and the base schema and
+			// projection are set afterwards
+			b := plan.NewBuilderDefault()
+			projected := types.NamedStruct{Struct: types.StructType{Nullability: types.NullabilityRequired}}
+			items := make([]*substraitpb.Expression_MaskExpression_StructItem, len(tc.fields))
+			for i, field := range tc.fields {
+				projected.Names = append(projected.Names, schema.Names[field])
+				projected.Struct.Types = append(projected.Struct.Types, schema.Struct.Types[field])
+				items[i] = &substraitpb.Expression_MaskExpression_StructItem{Field: field}
+			}
+			var filter expr.Expression
+			if tc.filter != nil {
+				filter = tc.filter(b, b.NamedScan([]string{"substrait_read_projection"}, schema))
+			}
+			scan := b.NamedScan([]string{"substrait_read_projection"}, projected)
+			ref, err := b.RootFieldRef(scan, tc.sortBy)
+			s.Require().NoError(err)
+			sort, err := b.Sort(scan, expr.SortField{Expr: ref, Kind: types.SortAscNullsFirst})
+			s.Require().NoError(err)
+			p, err := b.Plan(sort, tc.names)
+			s.Require().NoError(err)
+			serialized := s.substraitPlan(p, func(pb *substraitpb.Plan) {
+				read := pb.GetRelations()[0].GetRoot().GetInput().GetSort().GetInput().GetRead()
+				read.BaseSchema = schema.ToProto()
+				read.Projection = &substraitpb.Expression_MaskExpression{
+					Select: &substraitpb.Expression_MaskExpression_StructSelect{StructItems: items},
+				}
+				if filter != nil {
+					read.Filter = filter.ToProto()
+				}
+			})
+
+			stmt, err := s.cnxn.NewStatement(s.ctx)
+			s.Require().NoError(err)
+			defer func() { s.NoError(stmt.Close(s.ctx)) }()
+
+			s.Require().NoError(stmt.SetSqlQuery(s.ctx, tc.expected))
+			expectedRdr, _, err := stmt.ExecuteQuery(s.ctx)
+			s.Require().NoError(err)
+			s.Require().True(expectedRdr.Next())
+			expected := expectedRdr.RecordBatch()
+			expected.Retain()
+			defer expected.Release()
+			expectedRdr.Release()
+
+			s.Require().NoError(stmt.SetSubstraitPlan(s.ctx, serialized))
+			rdr, _, err := stmt.ExecuteQuery(s.ctx)
+			s.Require().NoError(err)
+			defer rdr.Release()
+			s.Require().True(rdr.Next())
+			got := rdr.RecordBatch()
+			s.Truef(array.RecordEqual(expected, got), "expected: %s\ngot: %s", expected, got)
+			s.False(rdr.Next())
+			s.NoError(rdr.Err())
+		})
+	}
+}
+
 func (s *MySQLTestSuite) TestSubstraitProject() {
 	for _, query := range []string{
 		"DROP TABLE IF EXISTS substrait_project",
