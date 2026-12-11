@@ -758,6 +758,26 @@ func (s *MySQLTestSuite) TearDownSuite() {
 	s.mem.AssertSize(s.T(), 0)
 }
 
+func (s *MySQLTestSuite) TestCancelStreamingQuery() {
+	stmt, err := s.cnxn.NewStatement(s.ctx)
+	s.Require().NoError(err)
+	defer func() { s.NoError(stmt.Close(s.ctx)) }()
+	s.Require().NoError(stmt.SetOption(s.ctx, "adbc.statement.batch_size", "1"))
+	s.Require().NoError(stmt.SetSqlQuery(s.ctx, `WITH RECURSIVE seq(n) AS (
+ SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 512)
+ SELECT REPEAT('x',4096), IF(n=512,SLEEP(30),0) FROM seq`))
+	rdr, _, err := stmt.ExecuteQuery(s.ctx)
+	s.Require().NoError(err)
+	defer rdr.Release()
+	s.Require().True(rdr.Next())
+	s.Require().NoError(stmt.(driverbase.StatementCanceler).Cancel(s.ctx))
+	for rdr.Next() {
+	}
+	var status adbc.Error
+	s.Require().ErrorAs(rdr.Err(), &status)
+	s.Equal(adbc.StatusCancelled, status.Code)
+}
+
 func (s *MySQLTestSuite) TestBulkIngestManyColumns() {
 	const numCols = 100
 	const numRows = 5

@@ -16,6 +16,7 @@ package mysql
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"strconv"
@@ -485,11 +486,17 @@ func (f *mysqlConnectionFactory) CreateConnection(
 	conn *sqlwrapper.ConnectionImplBase,
 ) (sqlwrapper.ConnectionImpl, error) {
 	// Wrap the pre-built sqlwrapper connection with MySQL-specific functionality
-	return &mysqlConnectionImpl{
+	c := &mysqlConnectionImpl{
 		ConnectionImplBase:   conn,
 		vendor:               conn.Database.Derived.(*mysqlDatabase).vendor,
 		zeroDatetimeBehavior: conn.Database.Derived.(*mysqlDatabase).zeroDatetimeBehavior,
-	}, nil
+	}
+	if c.vendor == OptionValueVendorMySQL {
+		if err := c.Conn.QueryRowContext(ctx, "SELECT CONNECTION_ID(), @@server_uuid").Scan(&c.sessionID, &c.serverUUID); err != nil {
+			return nil, c.ErrorHelper.WrapIO(err, "get session identity")
+		}
+	}
+	return c, nil
 }
 
 func (f *mysqlConnectionFactory) CreateStatement(stmt *sqlwrapper.StatementImplBase) (sqlwrapper.StatementImpl, error) {
@@ -583,13 +590,6 @@ func (c *mysqlConnectionImpl) NewStatement(ctx context.Context) (adbc.StatementW
 			return nil, errors.Join(err, closeErr)
 		}
 		return nil, err
-	}
-	if c.vendor == OptionValueVendorMySQL {
-		if c.sessionID == 0 {
-			if err := c.Conn.QueryRowContext(ctx, "SELECT CONNECTION_ID(), @@server_uuid").Scan(&c.sessionID, &c.serverUUID); err != nil {
-				return nil, errors.Join(err, stmt.Close(ctx))
-			}
-		}
 	}
 	return stmt, nil
 }
@@ -692,12 +692,42 @@ func (s *mysqlStatement) InterruptQuery(ctx context.Context, cancelQuery context
 	// On a UUID mismatch EXP(1000) raises ER_DATA_OUT_OF_RANGE before KILL
 	// receives a thread ID. This avoids relying on a reserved thread ID.
 	query := fmt.Sprintf("KILL QUERY IF(@@server_uuid = X'%x', %d, EXP(1000))", c.serverUUID, c.sessionID)
-	if _, err := c.Db.ExecContext(ctx, query); err != nil {
-		var mysqlErr *nativemysql.MySQLError
-		if errors.As(err, &mysqlErr) && mysqlErr.Number == 1690 {
-			return s.Base().ErrorHelper.InvalidState("control connection reached a different MySQL server")
-		}
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+	}
+	control, err := c.Db.Driver().(databaseConnector).Connect(ctx)
+	if err != nil {
+		cancelQuery()
 		return err
 	}
-	return nil
+	_, err = control.(driver.ExecerContext).ExecContext(ctx, query, nil)
+	closeErr := control.Close()
+	if err != nil {
+		cancelQuery()
+		var mysqlErr *nativemysql.MySQLError
+		if errors.As(err, &mysqlErr) && mysqlErr.Number == 1690 {
+			err = s.Base().ErrorHelper.InvalidState("control connection reached a different MySQL server")
+		}
+	}
+	return errors.Join(err, closeErr)
+}
+
+type mysqlRecordReader struct {
+	array.RecordReader
+
+	errorHelper *driverbase.ErrorHelper
+}
+
+func (r *mysqlRecordReader) Err() error {
+	return r.errorHelper.WrapIO(r.RecordReader.Err(), "read query results")
+}
+
+func (s *mysqlStatement) ExecuteQuery(ctx context.Context) (array.RecordReader, int64, error) {
+	reader, count, err := s.StatementImplBase.ExecuteQuery(ctx)
+	if err != nil || reader == nil {
+		return reader, count, err
+	}
+	return &mysqlRecordReader{reader, &s.Base().ErrorHelper}, count, nil
 }
