@@ -41,7 +41,6 @@ const (
 	OptionKeyZeroDatetimeBehavior = "mysql.query.zero_datetime_behavior"
 
 	OptionValueVendorMySQL    = "mysql"
-	OptionValueVendorMariaDB  = "mariadb"
 	OptionValueVendorDatabend = "databend"
 
 	OptionValueZeroDatetimeBehaviorError         = "error"

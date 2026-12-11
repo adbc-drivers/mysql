@@ -61,9 +61,9 @@ type sqlExpr struct {
 	// column is the unquoted name of the column, for expressions that are a
 	// column of a table or subquery
 	column string
-	// constant is set for literals and functions of constants, including
-	// through references to projected constants
-	constant bool
+	// integerLiteral marks literals MySQL would read as column positions in
+	// ORDER BY, including through references to projected literals.
+	integerLiteral bool
 	// qualified is the expression with its column references qualified. It's
 	// set for projected expressions that aren't a column.
 	qualified string
@@ -549,10 +549,8 @@ func (t *substraitTranslator) sortRelToQuery(sort *substraitpb.SortRel) (*select
 	return q, applyEmit(q, sort.GetCommon())
 }
 
-// sortFieldToKey translates a sort field. It returns false for a constant
-// key, which doesn't affect the order, and which MySQL would read as a column
-// position if it's an integer. MariaDB also reads boolean constants as
-// column positions, e.g. NOT FALSE as 1.
+// sortFieldToKey translates a sort field. It returns false for integer
+// literals, which MySQL would read as column positions.
 func (t *substraitTranslator) sortFieldToKey(field *substraitpb.SortField, input []sqlExpr) (sortKey, bool, error) {
 	if field.GetExpr() == nil {
 		return sortKey{}, false, substraitInvalid("sort field has no expression")
@@ -589,7 +587,7 @@ func (t *substraitTranslator) sortFieldToKey(field *substraitpb.SortField, input
 	if !isComparableType(expr.typ) {
 		return sortKey{}, false, substraitUnsupported("sorting by type %T", expr.typ.GetKind())
 	}
-	if expr.constant {
+	if expr.integerLiteral {
 		return sortKey{}, false, nil
 	}
 	key.expr = expr.sql
@@ -872,9 +870,7 @@ func (t *substraitTranslator) exprToSQL(e *substraitpb.Expression, input []sqlEx
 	case *substraitpb.Expression_Selection:
 		return fieldReferenceToSQL(e.Selection, input)
 	case *substraitpb.Expression_Literal_:
-		lit, err := literalToSQL(e.Literal)
-		lit.constant = true
-		return lit, err
+		return literalToSQL(e.Literal)
 	case *substraitpb.Expression_ScalarFunction_:
 		return t.scalarFunctionToSQL(e.ScalarFunction, input)
 	case *substraitpb.Expression_SingularOrList_:
@@ -943,16 +939,16 @@ func literalToSQL(lit *substraitpb.Expression_Literal) (sqlExpr, error) {
 		if l.I8 < math.MinInt8 || l.I8 > math.MaxInt8 {
 			return sqlExpr{}, substraitInvalid("i8 literal %d out of range", l.I8)
 		}
-		return sqlExpr{sql: intLiteralToSQL(int64(l.I8)), typ: i8Type}, nil
+		return sqlExpr{sql: intLiteralToSQL(int64(l.I8)), typ: i8Type, integerLiteral: true}, nil
 	case *substraitpb.Expression_Literal_I16:
 		if l.I16 < math.MinInt16 || l.I16 > math.MaxInt16 {
 			return sqlExpr{}, substraitInvalid("i16 literal %d out of range", l.I16)
 		}
-		return sqlExpr{sql: intLiteralToSQL(int64(l.I16)), typ: i16Type}, nil
+		return sqlExpr{sql: intLiteralToSQL(int64(l.I16)), typ: i16Type, integerLiteral: true}, nil
 	case *substraitpb.Expression_Literal_I32:
-		return sqlExpr{sql: intLiteralToSQL(int64(l.I32)), typ: i32Type}, nil
+		return sqlExpr{sql: intLiteralToSQL(int64(l.I32)), typ: i32Type, integerLiteral: true}, nil
 	case *substraitpb.Expression_Literal_I64:
-		return sqlExpr{sql: intLiteralToSQL(l.I64), typ: i64Type}, nil
+		return sqlExpr{sql: intLiteralToSQL(l.I64), typ: i64Type, integerLiteral: true}, nil
 	case *substraitpb.Expression_Literal_Fp32:
 		s, err := floatLiteralToSQL(float64(l.Fp32))
 		return sqlExpr{sql: s, typ: fp32Type}, err
@@ -1087,9 +1083,8 @@ func isComparableType(t *substraitpb.Type) bool {
 	return false
 }
 
-// sameType reports whether a and b are the same type, ignoring nullability.
-// Parameters matter: MariaDB rounds a DECIMAL constant to the column's scale
-// when it uses an index, so 1.005 matches 1.01 in a DECIMAL(5,2) column.
+// sameType reports whether a and b are the same type, including type
+// parameters but ignoring nullability.
 func sameType(a, b *substraitpb.Type) bool {
 	if fmt.Sprintf("%T", a.GetKind()) != fmt.Sprintf("%T", b.GetKind()) {
 		return false
@@ -1149,7 +1144,6 @@ func (t *substraitTranslator) scalarFunctionToSQL(fn *substraitpb.Expression_Sca
 	}
 
 	args := make([]sqlExpr, len(fn.GetArguments()))
-	constant := true
 	for i, arg := range fn.GetArguments() {
 		value := arg.GetValue()
 		if value == nil {
@@ -1159,7 +1153,6 @@ func (t *substraitTranslator) scalarFunctionToSQL(fn *substraitpb.Expression_Sca
 		if args[i], err = t.exprToSQL(value, input); err != nil {
 			return sqlExpr{}, err
 		}
-		constant = constant && args[i].constant
 	}
 
 	sql, err := functionToSQL(decl, args)
@@ -1173,22 +1166,19 @@ func (t *substraitTranslator) scalarFunctionToSQL(fn *substraitpb.Expression_Sca
 	if err := checkSupportedType(fn.GetOutputType()); err != nil {
 		return sqlExpr{}, err
 	}
-	return sqlExpr{sql: sql, typ: fn.GetOutputType(), constant: constant}, nil
+	return sqlExpr{sql: sql, typ: fn.GetOutputType()}, nil
 }
 
-// exprsToSQL translates a list of expressions, and reports whether they are
-// all constant.
-func (t *substraitTranslator) exprsToSQL(exprs []*substraitpb.Expression, input []sqlExpr) ([]sqlExpr, bool, error) {
+// exprsToSQL translates a list of expressions.
+func (t *substraitTranslator) exprsToSQL(exprs []*substraitpb.Expression, input []sqlExpr) ([]sqlExpr, error) {
 	out := make([]sqlExpr, len(exprs))
-	constant := true
 	for i, e := range exprs {
 		var err error
 		if out[i], err = t.exprToSQL(e, input); err != nil {
-			return nil, false, err
+			return nil, err
 		}
-		constant = constant && out[i].constant
 	}
-	return out, constant, nil
+	return out, nil
 }
 
 // singularOrListToSQL translates value = option1 OR value = option2 OR ...
@@ -1201,7 +1191,7 @@ func (t *substraitTranslator) singularOrListToSQL(list *substraitpb.Expression_S
 	if err != nil {
 		return sqlExpr{}, err
 	}
-	options, constant, err := t.exprsToSQL(list.GetOptions(), input)
+	options, err := t.exprsToSQL(list.GetOptions(), input)
 	if err != nil {
 		return sqlExpr{}, err
 	}
@@ -1210,16 +1200,15 @@ func (t *substraitTranslator) singularOrListToSQL(list *substraitpb.Expression_S
 	}
 	if len(options) == 0 {
 		// An empty OR, which MySQL can't write as IN ()
-		return sqlExpr{sql: "FALSE", typ: boolType, constant: true}, nil
+		return sqlExpr{sql: "FALSE", typ: boolType}, nil
 	}
 	parts := make([]string, len(options))
 	for i, option := range options {
 		parts[i] = option.sql
 	}
 	return sqlExpr{
-		sql:      "(" + value.sql + " IN (" + strings.Join(parts, ", ") + "))",
-		typ:      boolType,
-		constant: constant && value.constant,
+		sql: "(" + value.sql + " IN (" + strings.Join(parts, ", ") + "))",
+		typ: boolType,
 	}, nil
 }
 
@@ -1230,7 +1219,7 @@ func (t *substraitTranslator) multiOrListToSQL(list *substraitpb.Expression_Mult
 	if len(list.GetValue()) == 0 {
 		return sqlExpr{}, substraitInvalid("multi-value IN list without values")
 	}
-	values, constant, err := t.exprsToSQL(list.GetValue(), input)
+	values, err := t.exprsToSQL(list.GetValue(), input)
 	if err != nil {
 		return sqlExpr{}, err
 	}
@@ -1245,11 +1234,10 @@ func (t *substraitTranslator) multiOrListToSQL(list *substraitpb.Expression_Mult
 		if len(record.GetFields()) != len(values) {
 			return sqlExpr{}, substraitInvalid("multi-value IN list option %d has %d fields, expected %d", i, len(record.GetFields()), len(values))
 		}
-		fields, fieldsConstant, err := t.exprsToSQL(record.GetFields(), input)
+		fields, err := t.exprsToSQL(record.GetFields(), input)
 		if err != nil {
 			return sqlExpr{}, err
 		}
-		constant = constant && fieldsConstant
 		parts := make([]string, len(fields))
 		for j, field := range fields {
 			columns[j] = append(columns[j], field)
@@ -1263,16 +1251,15 @@ func (t *substraitTranslator) multiOrListToSQL(list *substraitpb.Expression_Mult
 		}
 	}
 	if len(records) == 0 {
-		return sqlExpr{sql: "FALSE", typ: boolType, constant: true}, nil
+		return sqlExpr{sql: "FALSE", typ: boolType}, nil
 	}
 	parts := make([]string, len(values))
 	for i, value := range values {
 		parts[i] = value.sql
 	}
 	return sqlExpr{
-		sql:      "(" + rowToSQL(parts) + " IN (" + strings.Join(records, ", ") + "))",
-		typ:      boolType,
-		constant: constant,
+		sql: "(" + rowToSQL(parts) + " IN (" + strings.Join(records, ", ") + "))",
+		typ: boolType,
 	}, nil
 }
 

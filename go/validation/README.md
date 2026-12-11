@@ -32,13 +32,11 @@
    Alternate targets:
 
    ```shell
-   export MARIADB_DSN="my:password@tcp(localhost:3307)/db"
    export DATABEND_DSN="root@tcp(localhost:3308)/default"
    ```
 3. Run the validation suite:
 
    ```shell
    pixi run validate --vendor-version mysql
-   pixi run validate --vendor-version mariadb
    pixi run validate --vendor-version databend
    ```

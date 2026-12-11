@@ -24,7 +24,7 @@ This driver provides access to [MySQL][mysql], a free and
 open-source relational database management system.
 
 :::{note}
-For MariaDB, we recommend the [dedicated MariaDB driver](https://github.com/adbc-drivers/mariadb/blob/main/go/docs/mariadb.md).
+MariaDB is not supported. Use the [dedicated MariaDB driver](https://github.com/adbc-drivers/mariadb/blob/main/go/docs/mariadb.md).
 :::
 
 ## Installation

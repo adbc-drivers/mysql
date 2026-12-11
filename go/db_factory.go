@@ -124,7 +124,7 @@ func (f *MySQLDBFactory) applyUTCSettings(dsn, vendor string, logger *slog.Logge
 	}
 
 	switch normalizedVendor {
-	case "", OptionValueVendorMySQL, OptionValueVendorMariaDB:
+	case "", OptionValueVendorMySQL:
 		if existingTz, exists := cfg.Params["time_zone"]; exists && existingTz != "'+00:00'" && existingTz != "'UTC'" {
 			if logger != nil {
 				logger.Warn("time_zone parameter is not supported, overriding to UTC",
