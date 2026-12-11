@@ -1,4 +1,4 @@
-# Copyright (c) 2025 ADBC Drivers Contributors
+# Copyright (c) 2025-2026 ADBC Drivers Contributors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,9 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+name: mysql
 services:
   test-service:
-    image: mysql:9.4
+    image: mysql:9.7
+    command: ["--local-infile=1"]
+    depends_on:
+      otel-collector:
+        condition: service_started
     environment:
       MYSQL_ROOT_PASSWORD: "password"
       MYSQL_DATABASE: db
@@ -28,3 +33,47 @@ services:
       start_period: 20s
     ports:
       - 3306:3306
+    volumes:
+      - ./ci/docker/mysql-init.sql:/docker-entrypoint-initdb.d/mysql-init.sql:ro
+      - ./ci/docker/secondary.sql:/docker-entrypoint-initdb.d/secondary.sql:ro
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.156.0
+    user: "0:0"
+    command: ["--config=/otel/collector.yaml"]
+    ports:
+      - 4318:4318
+    volumes:
+      - ./.otel:/otel
+
+  mariadb:
+    image: mariadb:12.2
+    environment:
+      MARIADB_ROOT_PASSWORD: "password"
+      MARIADB_DATABASE: db
+      MARIADB_USER: my
+      MARIADB_PASSWORD: password
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    ports:
+      - 3307:3306
+    volumes:
+      - ./ci/docker/secondary.sql:/docker-entrypoint-initdb.d/secondary.sql:ro
+
+  databend:
+    image: datafuselabs/databend
+    environment:
+      QUERY_DEFAULT_USER: root
+      QUERY_DEFAULT_PASSWORD: ""
+    healthcheck:
+      test: ["CMD", "bash", "-lc", "echo >/dev/tcp/127.0.0.1/3307"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    ports:
+      - 3308:3307

@@ -16,12 +16,12 @@ package mysql
 
 import (
 	"context"
+	"database/sql/driver"
+	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
-
-	// register the "mysql" driver with database/sql
-	_ "github.com/go-sql-driver/mysql"
 
 	"github.com/adbc-drivers/driverbase-go/driverbase"
 	sqlwrapper "github.com/adbc-drivers/driverbase-go/sqlwrapper"
@@ -29,19 +29,101 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/extensions"
+	"github.com/apache/arrow-go/v18/arrow/flight/flightsql"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/go-ext/variant"
+	nativemysql "github.com/go-sql-driver/mysql"
 )
+
+const (
+	OptionKeyVendor               = "mysql.vendor"
+	OptionKeyOIDCToken            = "mysql.auth.oidc.token"
+	OptionKeyZeroDatetimeBehavior = "mysql.query.zero_datetime_behavior"
+
+	OptionValueVendorMySQL    = "mysql"
+	OptionValueVendorMariaDB  = "mariadb"
+	OptionValueVendorDatabend = "databend"
+
+	OptionValueZeroDatetimeBehaviorError         = "error"
+	OptionValueZeroDatetimeBehaviorConvertToNull = "convert_to_null"
+)
+
+type zeroDatetimeBehavior int
+
+const (
+	zeroDatetimeBehaviorError zeroDatetimeBehavior = iota
+	zeroDatetimeBehaviorConvertToNull
+)
+
+func (b zeroDatetimeBehavior) String() string {
+	switch b {
+	case zeroDatetimeBehaviorError:
+		return OptionValueZeroDatetimeBehaviorError
+	case zeroDatetimeBehaviorConvertToNull:
+		return OptionValueZeroDatetimeBehaviorConvertToNull
+	default:
+		return OptionValueZeroDatetimeBehaviorError
+	}
+}
+
+func parseZeroDatetimeBehavior(value string, errorHelper *driverbase.ErrorHelper) (zeroDatetimeBehavior, error) {
+	switch value {
+	case OptionValueZeroDatetimeBehaviorError:
+		return zeroDatetimeBehaviorError, nil
+	case OptionValueZeroDatetimeBehaviorConvertToNull:
+		return zeroDatetimeBehaviorConvertToNull, nil
+	default:
+		if errorHelper == nil {
+			return zeroDatetimeBehaviorError, fmt.Errorf(
+				"invalid %s value %q, expected %q or %q",
+				OptionKeyZeroDatetimeBehavior,
+				value,
+				OptionValueZeroDatetimeBehaviorError,
+				OptionValueZeroDatetimeBehaviorConvertToNull)
+		}
+		return zeroDatetimeBehaviorError, errorHelper.InvalidArgument(
+			"invalid %s value %q, expected %q or %q",
+			OptionKeyZeroDatetimeBehavior,
+			value,
+			OptionValueZeroDatetimeBehaviorError,
+			OptionValueZeroDatetimeBehaviorConvertToNull)
+	}
+}
 
 // MySQLTypeConverter provides MySQL-specific type conversion enhancements
 type mySQLTypeConverter struct {
 	sqlwrapper.DefaultTypeConverter
+
+	zeroDatetimeBehavior zeroDatetimeBehavior
+}
+
+func makeTypeConverter(zeroDatetimeBehavior zeroDatetimeBehavior) sqlwrapper.TypeConverter {
+	return &mySQLTypeConverter{
+		VendorName:           "MySQL",
+		zeroDatetimeBehavior: zeroDatetimeBehavior,
+	}
+}
+
+// normalizeUnsignedTypeName converts "UNSIGNED INT" -> "INT UNSIGNED" format
+// The go-sql-driver/mysql returns "UNSIGNED X" but the default type converter expects "X UNSIGNED"
+func normalizeUnsignedTypeName(typeName string) string {
+	if after, ok := strings.CutPrefix(typeName, "UNSIGNED "); ok {
+		return after + " UNSIGNED"
+	}
+	return typeName
 }
 
 // ConvertRawColumnType implements TypeConverter with MySQL-specific enhancements
 func (m *mySQLTypeConverter) ConvertRawColumnType(colType sqlwrapper.ColumnType) (arrow.DataType, bool, arrow.Metadata, error) {
 	typeName := strings.ToUpper(colType.DatabaseTypeName)
 	nullable := colType.Nullable
+
+	// Normalize "UNSIGNED X" to "X UNSIGNED" for the default type converter
+	// Only update DatabaseTypeName when reordering is needed, to preserve original casing in metadata
+	typeName = normalizeUnsignedTypeName(typeName)
+	if typeName != strings.ToUpper(colType.DatabaseTypeName) {
+		colType.DatabaseTypeName = typeName
+	}
 
 	switch typeName {
 	case "BIT":
@@ -83,28 +165,32 @@ func (m *mySQLTypeConverter) ConvertRawColumnType(colType sqlwrapper.ColumnType)
 		metadata := arrow.MetadataFrom(metadataMap)
 		return arrow.BinaryTypes.String, nullable, metadata, nil
 
-	case "TIMESTAMP":
-		var timestampType arrow.DataType
+	case "DATETIME", "TIMESTAMP":
 		metadataMap := map[string]string{
 			sqlwrapper.MetaKeyDatabaseTypeName: colType.DatabaseTypeName,
 			sqlwrapper.MetaKeyColumnName:       colType.Name,
 		}
 
+		timestampType := &arrow.TimestampType{Unit: arrow.Microsecond}
 		if colType.Precision != nil {
 			precision := *colType.Precision
 			metadataMap[sqlwrapper.MetaKeyFractionalSecondsPrecision] = fmt.Sprintf("%d", precision)
-			if precision > 6 {
-				precision = 6
+			switch {
+			case precision == 0:
+				timestampType.Unit = arrow.Second
+			case precision >= 1 && precision <= 3:
+				timestampType.Unit = arrow.Millisecond
+			case precision >= 4 && precision <= 6:
+				timestampType.Unit = arrow.Microsecond
 			}
-			timeUnit := arrow.TimeUnit(precision / 3)
-			timestampType = &arrow.TimestampType{Unit: timeUnit, TimeZone: "UTC"}
-		} else {
-			// No precision info available, default to microseconds (most common)
-			timestampType = &arrow.TimestampType{Unit: arrow.Microsecond, TimeZone: "UTC"}
+		}
+
+		if typeName == "TIMESTAMP" {
+			timestampType.TimeZone = "UTC"
 		}
 
 		metadata := arrow.MetadataFrom(metadataMap)
-		return timestampType, colType.Nullable, metadata, nil
+		return timestampType, nullable, metadata, nil
 
 	default:
 		// Fall back to default conversion for standard types
@@ -128,6 +214,45 @@ func (m *mySQLTypeConverter) CreateInserter(field *arrow.Field, builder array.Bu
 		}
 		// Fall through to default for non-spatial binary
 		return m.DefaultTypeConverter.CreateInserter(field, builder)
+	case *arrow.Date32Type:
+		defaultInserter, err := m.DefaultTypeConverter.CreateInserter(field, builder)
+		if err != nil {
+			return nil, err
+		}
+		return &mysqlZeroDatetimeInserter{
+			builder:              builder,
+			defaultInserter:      defaultInserter,
+			zeroDatetimeBehavior: m.zeroDatetimeBehavior,
+		}, nil
+	case *arrow.Date64Type:
+		defaultInserter, err := m.DefaultTypeConverter.CreateInserter(field, builder)
+		if err != nil {
+			return nil, err
+		}
+		return &mysqlZeroDatetimeInserter{
+			builder:              builder,
+			defaultInserter:      defaultInserter,
+			zeroDatetimeBehavior: m.zeroDatetimeBehavior,
+		}, nil
+	case *arrow.TimestampType:
+		defaultInserter, err := m.DefaultTypeConverter.CreateInserter(field, builder)
+		if err != nil {
+			return nil, err
+		}
+		return &mysqlZeroDatetimeInserter{
+			builder:              builder,
+			defaultInserter:      defaultInserter,
+			zeroDatetimeBehavior: m.zeroDatetimeBehavior,
+		}, nil
+	case *arrow.Uint64Type:
+		defaultInserter, err := m.DefaultTypeConverter.CreateInserter(field, builder)
+		if err != nil {
+			return nil, err
+		}
+		return &mysqlUint64Inserter{
+			builder:         builder.(*array.Uint64Builder),
+			defaultInserter: defaultInserter,
+		}, nil
 	default:
 		// For all other types, use default inserter
 		return m.DefaultTypeConverter.CreateInserter(field, builder)
@@ -193,6 +318,86 @@ func (ins *mysqlSpatialInserter) AppendValue(sqlValue any) error {
 	return nil
 }
 
+// mysqlUint64Inserter handles BIGINT UNSIGNED values above math.MaxInt64, which
+// go-sql-driver/mysql returns as []byte when using the binary protocol
+type mysqlUint64Inserter struct {
+	builder         *array.Uint64Builder
+	defaultInserter sqlwrapper.Inserter
+}
+
+func (ins *mysqlUint64Inserter) AppendValue(sqlValue any) error {
+	t, ok := sqlValue.([]byte)
+	if !ok {
+		return ins.defaultInserter.AppendValue(sqlValue)
+	}
+
+	parsed, err := strconv.ParseUint(string(t), 10, 64)
+	if err != nil {
+		return fmt.Errorf("cannot convert %q to uint64: %w", t, err)
+	}
+	ins.builder.Append(parsed)
+	return nil
+}
+
+type mysqlZeroDatetimeInserter struct {
+	builder              array.Builder
+	defaultInserter      sqlwrapper.Inserter
+	zeroDatetimeBehavior zeroDatetimeBehavior
+}
+
+func (ins *mysqlZeroDatetimeInserter) AppendValue(sqlValue any) error {
+	isZeroDatetime, err := isZeroDatetimeValue(sqlValue)
+	if err != nil {
+		return err
+	}
+	if !isZeroDatetime {
+		return ins.defaultInserter.AppendValue(sqlValue)
+	}
+
+	switch ins.zeroDatetimeBehavior {
+	case zeroDatetimeBehaviorError:
+		return adbc.Error{
+			Code: adbc.StatusInvalidData,
+			Msg:  "zero datetime value cannot be converted to Arrow date or timestamp",
+		}
+	case zeroDatetimeBehaviorConvertToNull:
+		ins.builder.AppendNull()
+		return nil
+	default:
+		return adbc.Error{
+			Code: adbc.StatusInvalidData,
+			Msg:  "zero datetime value cannot be converted to Arrow date or timestamp",
+		}
+	}
+}
+
+func isZeroDatetimeValue(sqlValue any) (bool, error) {
+	switch v := sqlValue.(type) {
+	case nil:
+		return false, nil
+	case []byte:
+		return hasZeroDatePrefix(string(v)), nil
+	case string:
+		return hasZeroDatePrefix(v), nil
+	default:
+		return false, nil
+	}
+}
+
+func hasZeroDatePrefix(value string) bool {
+	if len(value) < len("0000-00-00") {
+		return false
+	}
+	if value[4] != '-' || value[7] != '-' {
+		return false
+	}
+
+	year := value[:4]
+	month := value[5:7]
+	day := value[8:10]
+	return year == "0000" || month == "00" || day == "00"
+}
+
 // ConvertArrowToGo implements MySQL-specific Arrow value to Go value conversion
 func (m *mySQLTypeConverter) ConvertArrowToGo(arrowArray arrow.Array, index int, field *arrow.Field) (any, error) {
 	if arrowArray.IsNull(index) {
@@ -235,24 +440,28 @@ func (m *mySQLTypeConverter) ConvertArrowToGo(arrowArray arrow.Array, index int,
 
 		return m.DefaultTypeConverter.ConvertArrowToGo(arrowArray, index, field)
 
+	case *array.Float16:
+		return a.Value(index).Float32(), nil
+
 	default:
 		// For all other types, use default conversion
 		return m.DefaultTypeConverter.ConvertArrowToGo(arrowArray, index, field)
 	}
 }
 
-// mysqlConnectionImpl extends sqlwrapper connection with DbObjectsEnumerator
+// mysqlConnectionImpl extends sqlwrapper connection with MySQL-specific functionality
 type mysqlConnectionImpl struct {
 	*sqlwrapper.ConnectionImplBase // Embed sqlwrapper connection for all standard functionality
 
-	version string
+	sessionID            uint64
+	serverUUID           string
+	version              string
+	vendor               string
+	zeroDatetimeBehavior zeroDatetimeBehavior
 }
 
 // implements BulkIngester interface
 var _ sqlwrapper.BulkIngester = (*mysqlConnectionImpl)(nil)
-
-// implements DbObjectsEnumerator interface
-var _ driverbase.DbObjectsEnumerator = (*mysqlConnectionImpl)(nil)
 
 // implements CurrentNameSpacer interface
 var _ driverbase.CurrentNamespacer = (*mysqlConnectionImpl)(nil)
@@ -261,34 +470,264 @@ var _ driverbase.CurrentNamespacer = (*mysqlConnectionImpl)(nil)
 var _ driverbase.TableTypeLister = (*mysqlConnectionImpl)(nil)
 
 // mysqlConnectionFactory creates MySQL connections
-type mysqlConnectionFactory struct{}
+type mysqlConnectionFactory struct {
+}
 
-// CreateConnection implements sqlwrapper.ConnectionFactory
+func (f *mysqlConnectionFactory) CreateDatabase(database *sqlwrapper.DatabaseImplBase) (sqlwrapper.DatabaseImpl, error) {
+	return &mysqlDatabase{
+		DatabaseImplBase:     database,
+		vendor:               OptionValueVendorMySQL,
+		zeroDatetimeBehavior: zeroDatetimeBehaviorError,
+	}, nil
+}
+
 func (f *mysqlConnectionFactory) CreateConnection(
 	ctx context.Context,
 	conn *sqlwrapper.ConnectionImplBase,
 ) (sqlwrapper.ConnectionImpl, error) {
 	// Wrap the pre-built sqlwrapper connection with MySQL-specific functionality
-	return &mysqlConnectionImpl{
-		ConnectionImplBase: conn,
+	c := &mysqlConnectionImpl{
+		ConnectionImplBase:   conn,
+		vendor:               conn.Database.Derived.(*mysqlDatabase).vendor,
+		zeroDatetimeBehavior: conn.Database.Derived.(*mysqlDatabase).zeroDatetimeBehavior,
+	}
+	if c.vendor == OptionValueVendorMySQL {
+		if err := c.Conn.QueryRowContext(ctx, "SELECT CONNECTION_ID(), @@server_uuid").Scan(&c.sessionID, &c.serverUUID); err != nil {
+			return nil, c.ErrorHelper.WrapIO(err, "get session identity")
+		}
+	}
+	return c, nil
+}
+
+func (f *mysqlConnectionFactory) CreateStatement(stmt *sqlwrapper.StatementImplBase) (sqlwrapper.StatementImpl, error) {
+	return &mysqlStatement{
+		StatementImplBase:    stmt,
+		zeroDatetimeBehavior: stmt.Conn.Derived.(*mysqlConnectionImpl).zeroDatetimeBehavior,
 	}, nil
 }
 
-// NewDriver constructs the ADBC Driver for "mysql".
-func NewDriver(alloc memory.Allocator) adbc.Driver {
-	vendorName := "MySQL"
-	typeConverter := &mySQLTypeConverter{
-		DefaultTypeConverter: sqlwrapper.DefaultTypeConverter{VendorName: vendorName},
-	}
+type mysqlDatabase struct {
+	*sqlwrapper.DatabaseImplBase
 
-	driver := sqlwrapper.NewDriver(alloc, "mysql", vendorName, NewMySQLDBFactory(), typeConverter).
-		WithConnectionFactory(&mysqlConnectionFactory{}).
+	vendor               string
+	zeroDatetimeBehavior zeroDatetimeBehavior
+}
+
+func (db *mysqlDatabase) SetOptions(ctx context.Context, opts map[string]string) error {
+	for key, value := range opts {
+		if err := db.SetOption(ctx, key, value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (db *mysqlDatabase) GetOption(ctx context.Context, key string) (string, error) {
+	switch key {
+	case OptionKeyVendor:
+		return db.vendor, nil
+	case OptionKeyZeroDatetimeBehavior:
+		return db.zeroDatetimeBehavior.String(), nil
+	default:
+		return db.DatabaseImplBase.GetOption(ctx, key)
+	}
+}
+
+func (db *mysqlDatabase) SetOption(ctx context.Context, key, value string) error {
+	switch key {
+	case OptionKeyVendor:
+		db.vendor = strings.ToLower(strings.TrimSpace(value))
+		if db.vendor == "" {
+			db.vendor = OptionValueVendorMySQL
+		}
+		return nil
+	case OptionKeyZeroDatetimeBehavior:
+		behavior, err := parseZeroDatetimeBehavior(value, &db.ErrorHelper)
+		if err != nil {
+			return err
+		}
+		db.zeroDatetimeBehavior = behavior
+		return nil
+	default:
+		return db.DatabaseImplBase.SetOption(ctx, key, value)
+	}
+}
+
+type mysqlStatement struct {
+	*sqlwrapper.StatementImplBase
+
+	zeroDatetimeBehavior zeroDatetimeBehavior
+}
+
+func (s *mysqlStatement) MakeTypeConverter(vendorName string) sqlwrapper.TypeConverter {
+	return makeTypeConverter(s.zeroDatetimeBehavior)
+}
+
+// SetSubstraitPlan translates the Substrait plan into SQL and sets it as the
+// statement's query.
+func (s *mysqlStatement) SetSubstraitPlan(ctx context.Context, plan []byte) error {
+	query, err := substraitToSQL(plan)
+	if err != nil {
+		if errors.Is(err, errSubstraitUnsupported) {
+			err = s.Base().ErrorHelper.NotImplemented("%s", err)
+		} else {
+			err = s.Base().ErrorHelper.InvalidArgument("%s", err)
+		}
+		// Don't leave a previously set query behind to be executed by mistake
+		return errors.Join(err, s.SetSqlQuery(ctx, ""))
+	}
+	return s.SetSqlQuery(ctx, query)
+}
+
+func (c *mysqlConnectionImpl) NewStatement(ctx context.Context) (adbc.StatementWithContext, error) {
+	stmt, err := c.ConnectionImplBase.NewStatement(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := stmt.SetOption(ctx, OptionKeyZeroDatetimeBehavior, c.zeroDatetimeBehavior.String()); err != nil {
+		closeErr := stmt.Close(ctx)
+		if closeErr != nil {
+			return nil, errors.Join(err, closeErr)
+		}
+		return nil, err
+	}
+	return stmt, nil
+}
+
+func (c *mysqlConnectionImpl) GetOption(ctx context.Context, key string) (string, error) {
+	switch key {
+	case OptionKeyZeroDatetimeBehavior:
+		return c.zeroDatetimeBehavior.String(), nil
+	default:
+		return c.ConnectionImplBase.GetOption(ctx, key)
+	}
+}
+
+func (c *mysqlConnectionImpl) SetOption(ctx context.Context, key, value string) error {
+	switch key {
+	case OptionKeyZeroDatetimeBehavior:
+		behavior, err := parseZeroDatetimeBehavior(value, &c.Base().ErrorHelper)
+		if err != nil {
+			return err
+		}
+		c.zeroDatetimeBehavior = behavior
+		return nil
+	default:
+		return c.ConnectionImplBase.SetOption(ctx, key, value)
+	}
+}
+
+func (s *mysqlStatement) GetOption(ctx context.Context, key string) (string, error) {
+	switch key {
+	case OptionKeyZeroDatetimeBehavior:
+		return s.zeroDatetimeBehavior.String(), nil
+	default:
+		return s.StatementImplBase.GetOption(ctx, key)
+	}
+}
+
+func (s *mysqlStatement) SetOption(ctx context.Context, key, value string) error {
+	switch key {
+	case adbc.OptionValueIngestTargetDBSchema:
+		if value != "" {
+			return s.Base().ErrorHelper.InvalidArgument("specify the target MySQL database as the catalog via %s", adbc.OptionValueIngestTargetCatalog)
+		}
+		return s.StatementImplBase.SetOption(ctx, key, value)
+	case OptionKeyZeroDatetimeBehavior:
+		behavior, err := parseZeroDatetimeBehavior(value, &s.Base().ErrorHelper)
+		if err != nil {
+			return err
+		}
+		s.zeroDatetimeBehavior = behavior
+		return nil
+	default:
+		return s.StatementImplBase.SetOption(ctx, key, value)
+	}
+}
+
+// infoSqlIdentifierQuoteChar is the Flight SQL GetSqlInfo code for
+// SQL_IDENTIFIER_QUOTE_CHAR, in the [500, 1000) XDBC range reserved by ADBC.
+const infoSqlIdentifierQuoteChar = 504
+
+type mysqlDriver struct {
+	*sqlwrapper.Driver
+}
+
+func (d *mysqlDriver) NewDatabaseWithContext(ctx context.Context, opts map[string]string) (adbc.DatabaseWithContext, error) {
+	db, err := d.Driver.NewDatabaseWithContext(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	if err := db.SetOptions(ctx, map[string]string{OptionKeyVendor: opts[OptionKeyVendor]}); err != nil {
+		return nil, errors.Join(err, db.Close(ctx))
+	}
+	return db, nil
+}
+
+// NewDriver constructs the ADBC Driver for "mysql".
+func NewDriver(alloc memory.Allocator) driverbase.DriverWithContext {
+	factory := &mysqlConnectionFactory{}
+	driver := sqlwrapper.NewDriver(alloc, "mysql", "MySQL", NewMySQLDBFactory()).
+		WithDatabaseFactory(factory).
+		WithConnectionFactory(factory).
+		WithStatementFactory(factory).
 		WithErrorInspector(MySQLErrorInspector{})
 	driver.DriverInfo.MustRegister(map[adbc.InfoCode]any{
-		adbc.InfoDriverName:      "ADBC Driver Foundry Driver for MySQL",
-		adbc.InfoVendorSql:       true,
-		adbc.InfoVendorSubstrait: false,
+		adbc.InfoCode(flightsql.SqlInfoSchemaTerm):  "",
+		adbc.InfoCode(flightsql.SqlInfoCatalogTerm): "database",
+		adbc.InfoDriverName:                         "ADBC Driver Foundry Driver for MySQL",
+		adbc.InfoVendorSql:                          true,
+		adbc.InfoVendorSubstrait:                    true,
+		adbc.InfoCode(infoSqlIdentifierQuoteChar):   "`",
 	})
+	return &mysqlDriver{Driver: driver}
+}
 
-	return driver
+func (s *mysqlStatement) InterruptQuery(ctx context.Context, cancelQuery context.CancelFunc) error {
+	c := s.Conn.Derived.(*mysqlConnectionImpl)
+	if c.vendor != OptionValueVendorMySQL {
+		cancelQuery()
+		return nil
+	}
+	// On a UUID mismatch EXP(1000) raises ER_DATA_OUT_OF_RANGE before KILL
+	// receives a thread ID. This avoids relying on a reserved thread ID.
+	query := fmt.Sprintf("KILL QUERY IF(@@server_uuid = X'%x', %d, EXP(1000))", c.serverUUID, c.sessionID)
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+	}
+	control, err := c.Db.Driver().(databaseConnector).Connect(ctx)
+	if err != nil {
+		cancelQuery()
+		return err
+	}
+	_, err = control.(driver.ExecerContext).ExecContext(ctx, query, nil)
+	closeErr := control.Close()
+	if err != nil {
+		cancelQuery()
+		var mysqlErr *nativemysql.MySQLError
+		if errors.As(err, &mysqlErr) && mysqlErr.Number == 1690 {
+			err = s.Base().ErrorHelper.InvalidState("control connection reached a different MySQL server")
+		}
+	}
+	return errors.Join(err, closeErr)
+}
+
+type mysqlRecordReader struct {
+	array.RecordReader
+
+	errorHelper *driverbase.ErrorHelper
+}
+
+func (r *mysqlRecordReader) Err() error {
+	return r.errorHelper.WrapIO(r.RecordReader.Err(), "read query results")
+}
+
+func (s *mysqlStatement) ExecuteQuery(ctx context.Context) (array.RecordReader, int64, error) {
+	reader, count, err := s.StatementImplBase.ExecuteQuery(ctx)
+	if err != nil || reader == nil {
+		return reader, count, err
+	}
+	return &mysqlRecordReader{reader, &s.Base().ErrorHelper}, count, nil
 }

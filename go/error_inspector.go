@@ -16,6 +16,7 @@ package mysql
 
 import (
 	"errors"
+	"strings"
 
 	"github.com/apache/arrow-adbc/go/adbc"
 	"github.com/go-sql-driver/mysql"
@@ -43,6 +44,8 @@ func (m MySQLErrorInspector) InspectError(err error, defaultStatus adbc.Status) 
 			status = adbc.StatusAlreadyExists
 		case 1007: // ER_DB_CREATE_EXISTS
 			status = adbc.StatusAlreadyExists
+		case 1136: // ER_WRONG_VALUE_COUNT_ON_ROW
+			status = adbc.StatusAlreadyExists
 		case 1062: // ER_DUP_ENTRY
 			status = adbc.StatusIntegrity
 		case 1451: // ER_ROW_IS_REFERENCED_2 (foreign key constraint)
@@ -67,7 +70,7 @@ func (m MySQLErrorInspector) InspectError(err error, defaultStatus adbc.Status) 
 			status = adbc.StatusInvalidData
 		case 1205: // ER_LOCK_WAIT_TIMEOUT
 			status = adbc.StatusTimeout
-		case 1213: // ER_LOCK_DEADLOCK
+		case 1213, 1317: // ER_LOCK_DEADLOCK, ER_QUERY_INTERRUPTED
 			status = adbc.StatusCancelled
 		case 2002, 2003, 2006, 2013: // Various connection errors
 			status = adbc.StatusIO
@@ -101,6 +104,11 @@ func (m MySQLErrorInspector) InspectError(err error, defaultStatus adbc.Status) 
 			case "58": // System error
 				status = adbc.StatusInternal
 			}
+		}
+
+		message := strings.ToLower(mysqlErr.Message)
+		if strings.Contains(message, "not supported") || strings.Contains(message, "not support") {
+			status = adbc.StatusNotImplemented
 		}
 	}
 

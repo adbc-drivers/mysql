@@ -1,4 +1,4 @@
-# Copyright (c) 2025 ADBC Drivers Contributors
+# Copyright (c) 2025-2026 ADBC Drivers Contributors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -23,3 +23,23 @@ enable = [
 max-issues-per-linter = 0
 max-same-issues = 0
 uniq-by-line = false
+
+[linters]
+enable = [
+  "embeddedstructfieldcheck",  # LLM-ism: putting fields above embedded fields
+  "errcheck",
+  "govet",
+  "ineffassign",
+  "intrange",
+  "mirror",
+  "nolintlint",
+  "staticcheck",
+  "unused",
+]
+
+[linters.settings.embeddedstructfieldcheck]
+forbid-mutex = true
+
+[linters.settings.govet]
+# appears to be broken in go 1.27
+disable = ["inline"]

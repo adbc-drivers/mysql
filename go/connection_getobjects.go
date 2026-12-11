@@ -1,4 +1,4 @@
-// Copyright (c) 2025 ADBC Drivers Contributors
+// Copyright (c) 2025-2026 ADBC Drivers Contributors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,267 +18,256 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"path/filepath"
 	"strings"
 
 	"github.com/adbc-drivers/driverbase-go/driverbase"
+	"github.com/apache/arrow-adbc/go/adbc"
+	"github.com/apache/arrow-go/v18/arrow/array"
 )
 
-func (c *mysqlConnectionImpl) GetCatalogs(ctx context.Context, catalogFilter *string) (catalogs []string, err error) {
-	// In MySQL JDBC, getCatalogs() returns database names (catalogs are databases)
-	// Build query using strings.Builder
+// GetObjects implements adbc.Connection by running a single query on the
+// session connection (c.Conn) so that session-scoped objects like temporary
+// tables are visible in the results. (Though MySQL doesn't include temp
+// tables in INFORMATION_SCHEMA regardless.)
+//
+// The query joins SCHEMATA, a synthetic schema subquery, TABLES, and COLUMNS.
+// Levels beyond the requested depth are disabled with AND 1=0 in the join
+// condition. All filters (catalog, schema, table, column, table type) are
+// applied in SQL.
+func (c *mysqlConnectionImpl) GetObjects(ctx context.Context, depth adbc.ObjectDepth, catalog *string, dbSchema *string, tableName *string, columnName *string, tableType []string) (array.RecordReader, error) {
+	if err := c.ClearPending(); err != nil {
+		return nil, err
+	}
+
+	includeSchemas := depth != adbc.ObjectDepthCatalogs
+	includeTables := depth == adbc.ObjectDepthTables || depth == adbc.ObjectDepthColumns
+	includeColumns := depth == adbc.ObjectDepthColumns
+
 	var queryBuilder strings.Builder
-	queryBuilder.WriteString("SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA")
 	args := []any{}
 
-	if catalogFilter != nil {
-		queryBuilder.WriteString(" WHERE SCHEMA_NAME LIKE ?")
-		args = append(args, *catalogFilter)
-	}
-
-	queryBuilder.WriteString(" ORDER BY SCHEMA_NAME")
-
-	rows, err := c.Db.QueryContext(ctx, queryBuilder.String(), args...)
-	if err != nil {
-		return nil, c.ErrorHelper.WrapIO(err, "failed to query catalogs")
-	}
-	defer func() {
-		err = errors.Join(err, rows.Close())
-	}()
-
-	catalogs = make([]string, 0)
-	for rows.Next() {
-		var catalog string
-		if err := rows.Scan(&catalog); err != nil {
-			return nil, c.ErrorHelper.WrapIO(err, "failed to scan catalog")
-		}
-		catalogs = append(catalogs, catalog)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, c.ErrorHelper.WrapIO(err, "error during catalog iteration")
-	}
-
-	return catalogs, err
-}
-
-func (c *mysqlConnectionImpl) GetDBSchemasForCatalog(ctx context.Context, catalog string, schemaFilter *string) (schemas []string, err error) {
-	// In MySQL JDBC, getSchemas() returns empty - schemas are not supported
-	// For ADBC GetObjects, we return empty string as schema to maintain the hierarchy
-	// This allows: catalog (db name) -> schema ("") -> tables
-
-	// Apply schema filter - only empty string matches our single schema
-	if schemaFilter != nil {
-		matches, err := filepath.Match(*schemaFilter, "")
-		if err != nil {
-			return nil, c.ErrorHelper.WrapInvalidArgument(err, "invalid schema filter pattern")
-		}
-		if !matches {
-			return []string{}, nil // Schema filter doesn't match empty string
-		}
-	}
-
-	// Return empty string as the single schema for this catalog
-	return []string{""}, nil
-}
-
-func (c *mysqlConnectionImpl) GetTablesForDBSchema(ctx context.Context, catalog string, schema string, tableFilter *string, columnFilter *string, includeColumns bool) (tables []driverbase.TableInfo, err error) {
-	if includeColumns {
-		return c.getTablesWithColumns(ctx, catalog, schema, tableFilter, columnFilter)
-	}
-	return c.getTablesOnly(ctx, catalog, schema, tableFilter)
-}
-
-// getTablesOnly retrieves table information without columns
-func (c *mysqlConnectionImpl) getTablesOnly(ctx context.Context, catalog string, schema string, tableFilter *string) (tables []driverbase.TableInfo, err error) {
-	// In MySQL JDBC, catalog is the database name and schema should be empty
-	if schema != "" {
-		return []driverbase.TableInfo{}, nil // No tables for non-empty schemas
-	}
-
-	// Build query using strings.Builder
-	var queryBuilder strings.Builder
 	queryBuilder.WriteString(`
 		SELECT
-			TABLE_NAME,
-			TABLE_TYPE
-		FROM INFORMATION_SCHEMA.TABLES
-		WHERE TABLE_SCHEMA = ?`)
-
-	args := []any{catalog}
-
-	if tableFilter != nil {
-		queryBuilder.WriteString(` AND TABLE_NAME LIKE ?`)
-		args = append(args, *tableFilter)
-	}
-
-	queryBuilder.WriteString(` ORDER BY TABLE_NAME`)
-
-	rows, err := c.Db.QueryContext(ctx, queryBuilder.String(), args...)
-	if err != nil {
-		return nil, c.ErrorHelper.WrapIO(err, "failed to query tables for catalog %s", catalog)
-	}
-	defer func() {
-		err = errors.Join(err, rows.Close())
-	}()
-
-	tables = make([]driverbase.TableInfo, 0)
-	for rows.Next() {
-		var tableName, tableType string
-		if err := rows.Scan(&tableName, &tableType); err != nil {
-			return nil, c.ErrorHelper.WrapIO(err, "failed to scan table info")
-		}
-
-		tables = append(tables, driverbase.TableInfo{
-			TableName: tableName,
-			TableType: tableType,
-		})
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, c.ErrorHelper.WrapIO(err, "error during table iteration")
-	}
-
-	return tables, err
-}
-
-// getTablesWithColumns retrieves complete table and column information
-func (c *mysqlConnectionImpl) getTablesWithColumns(ctx context.Context, catalog string, schema string, tableFilter *string, columnFilter *string) (tables []driverbase.TableInfo, err error) {
-	// In MySQL JDBC, catalog is the database name and schema should be empty
-	if schema != "" {
-		return []driverbase.TableInfo{}, nil // No tables for non-empty schemas
-	}
-
-	type tableColumn struct {
-		TableName       string
-		TableType       string
-		OrdinalPosition int32
-		ColumnName      string
-		ColumnComment   sql.NullString
-		DataType        string
-		IsNullable      string
-		ColumnDefault   sql.NullString
-	}
-
-	// Build query using strings.Builder
-	var queryBuilder strings.Builder
-	queryBuilder.WriteString(`
-		SELECT
+			s.SCHEMA_NAME AS CATALOG_NAME,
+			sch.DB_SCHEMA_NAME,
 			t.TABLE_NAME,
 			t.TABLE_TYPE,
 			c.ORDINAL_POSITION,
 			c.COLUMN_NAME,
 			c.COLUMN_COMMENT,
 			c.DATA_TYPE,
+			c.COLUMN_TYPE,
 			c.IS_NULLABLE,
 			c.COLUMN_DEFAULT
-		FROM INFORMATION_SCHEMA.TABLES t
-		INNER JOIN INFORMATION_SCHEMA.COLUMNS c
+		FROM INFORMATION_SCHEMA.SCHEMATA s`)
+
+	// MySQL has no real schema concept. We model it as a single empty-string
+	// schema via a LEFT JOIN with a synthetic row. The schema filter is
+	// applied via LIKE on this column. AND 1=0 disables the join when
+	// depth is catalogs-only, producing NULL for DB_SCHEMA_NAME.
+	queryBuilder.WriteString(`
+		LEFT JOIN (SELECT '' AS DB_SCHEMA_NAME) sch
+			ON 1=1`)
+
+	if !includeSchemas {
+		queryBuilder.WriteString(` AND 1=0`)
+	} else if dbSchema != nil {
+		queryBuilder.WriteString(` AND sch.DB_SCHEMA_NAME LIKE ?`)
+		args = append(args, *dbSchema)
+	}
+
+	queryBuilder.WriteString(`
+		LEFT JOIN INFORMATION_SCHEMA.TABLES t
+			ON s.SCHEMA_NAME = t.TABLE_SCHEMA
+			AND sch.DB_SCHEMA_NAME IS NOT NULL`)
+
+	if !includeTables {
+		queryBuilder.WriteString(` AND 1=0`)
+	} else {
+		if tableName != nil {
+			queryBuilder.WriteString(` AND t.TABLE_NAME LIKE ?`)
+			args = append(args, *tableName)
+		}
+		if len(tableType) > 0 {
+			queryBuilder.WriteString(` AND t.TABLE_TYPE IN (` + placeholders(len(tableType)) + `)`)
+			for _, tt := range tableType {
+				args = append(args, tt)
+			}
+		}
+	}
+
+	queryBuilder.WriteString(`
+		LEFT JOIN INFORMATION_SCHEMA.COLUMNS c
 			ON t.TABLE_SCHEMA = c.TABLE_SCHEMA
-			AND t.TABLE_NAME = c.TABLE_NAME
-		WHERE t.TABLE_SCHEMA = ?`)
+			AND t.TABLE_NAME = c.TABLE_NAME`)
 
-	args := []any{catalog}
-
-	if tableFilter != nil {
-		queryBuilder.WriteString(` AND t.TABLE_NAME LIKE ?`)
-		args = append(args, *tableFilter)
-	}
-	if columnFilter != nil {
+	if !includeColumns {
+		queryBuilder.WriteString(` AND 1=0`)
+	} else if columnName != nil {
 		queryBuilder.WriteString(` AND c.COLUMN_NAME LIKE ?`)
-		args = append(args, *columnFilter)
+		args = append(args, *columnName)
 	}
 
-	queryBuilder.WriteString(` ORDER BY t.TABLE_NAME, c.ORDINAL_POSITION`)
+	if catalog != nil {
+		queryBuilder.WriteString(` WHERE s.SCHEMA_NAME LIKE ?`)
+		args = append(args, *catalog)
+	}
 
-	rows, err := c.Db.QueryContext(ctx, queryBuilder.String(), args...)
+	queryBuilder.WriteString(` ORDER BY s.SCHEMA_NAME, t.TABLE_NAME, c.ORDINAL_POSITION`)
+
+	rows, err := c.Conn.QueryContext(ctx, queryBuilder.String(), args...)
 	if err != nil {
-		return nil, c.ErrorHelper.WrapIO(err, "failed to query tables with columns for catalog %s", catalog)
+		return nil, c.ErrorHelper.WrapIO(err, "failed to query objects")
 	}
 	defer func() {
 		err = errors.Join(err, rows.Close())
 	}()
 
-	tables = make([]driverbase.TableInfo, 0)
+	// Group rows into the GetObjectsInfo hierarchy.
+	var infos []driverbase.GetObjectsInfo
+	var currentInfo *driverbase.GetObjectsInfo
 	var currentTable *driverbase.TableInfo
 
 	for rows.Next() {
-		var tc tableColumn
+		var (
+			catalogName     string
+			schemaName      sql.NullString
+			tblName         sql.NullString
+			tblType         sql.NullString
+			ordinalPosition sql.NullInt32
+			colName         sql.NullString
+			colComment      sql.NullString
+			dataType        sql.NullString
+			colType         sql.NullString
+			isNullable      sql.NullString
+			colDefault      sql.NullString
+		)
 
 		if err := rows.Scan(
-			&tc.TableName, &tc.TableType,
-			&tc.OrdinalPosition, &tc.ColumnName, &tc.ColumnComment,
-			&tc.DataType, &tc.IsNullable, &tc.ColumnDefault,
+			&catalogName, &schemaName, &tblName, &tblType,
+			&ordinalPosition, &colName, &colComment,
+			&dataType, &colType, &isNullable, &colDefault,
 		); err != nil {
-			return nil, c.ErrorHelper.WrapIO(err, "failed to scan table with columns")
+			return nil, c.ErrorHelper.WrapIO(err, "failed to scan objects row")
 		}
 
-		// Check if we need to create a new table entry
-		if currentTable == nil || currentTable.TableName != tc.TableName {
-			tables = append(tables, driverbase.TableInfo{
-				TableName: tc.TableName,
-				TableType: tc.TableType,
-			})
-			currentTable = &tables[len(tables)-1]
+		// New catalog?
+		if currentInfo == nil || *currentInfo.CatalogName != catalogName {
+			info := driverbase.GetObjectsInfo{CatalogName: driverbase.Nullable(catalogName)}
+			if schemaName.Valid {
+				schemaInfo := driverbase.DBSchemaInfo{DbSchemaName: driverbase.Nullable(schemaName.String)}
+				if includeTables {
+					schemaInfo.DbSchemaTables = []driverbase.TableInfo{}
+				}
+				info.CatalogDbSchemas = []driverbase.DBSchemaInfo{schemaInfo}
+			} else if includeSchemas {
+				info.CatalogDbSchemas = []driverbase.DBSchemaInfo{}
+			}
+			infos = append(infos, info)
+			currentInfo = &infos[len(infos)-1]
+			currentTable = nil
 		}
 
-		// Process column data
-		var radix sql.NullInt16
-		var nullable sql.NullInt16
-
-		// Set numeric precision radix (MySQL doesn't store this directly)
-		dataType := strings.ToUpper(tc.DataType)
-		switch dataType {
-		// Binary radix (base 2)
-		case "BIT":
-			radix = sql.NullInt16{Int16: 2, Valid: true}
-
-		// Decimal radix (base 10) - integer types
-		case "TINYINT", "SMALLINT", "MEDIUMINT", "INT", "INTEGER", "BIGINT":
-			radix = sql.NullInt16{Int16: 10, Valid: true}
-
-		// Decimal radix (base 10) - decimal/numeric types
-		case "DECIMAL", "DEC", "NUMERIC", "FIXED":
-			radix = sql.NullInt16{Int16: 10, Valid: true}
-
-		// Decimal radix (base 10) - floating point types
-		case "FLOAT", "DOUBLE", "DOUBLE PRECISION", "REAL":
-			radix = sql.NullInt16{Int16: 10, Valid: true}
-
-		// Decimal radix (base 10) - year type
-		case "YEAR":
-			radix = sql.NullInt16{Int16: 10, Valid: true}
-
-		// No radix for non-numeric types
-		default:
-			radix = sql.NullInt16{Valid: false}
+		if !tblName.Valid {
+			continue
 		}
 
-		// Set nullable information
-		switch tc.IsNullable {
-		case "YES":
-			nullable = sql.NullInt16{Int16: int16(driverbase.XdbcColumnNullable), Valid: true}
-		case "NO":
-			nullable = sql.NullInt16{Int16: int16(driverbase.XdbcColumnNoNulls), Valid: true}
+		// New table?
+		tables := &currentInfo.CatalogDbSchemas[0].DbSchemaTables
+		if currentTable == nil || currentTable.TableName != tblName.String {
+			tableInfo := driverbase.TableInfo{
+				TableName: tblName.String,
+				TableType: tblType.String,
+			}
+			if includeColumns {
+				tableInfo.TableColumns = []driverbase.ColumnInfo{}
+			}
+			*tables = append(*tables, tableInfo)
+			currentTable = &(*tables)[len(*tables)-1]
 		}
 
-		currentTable.TableColumns = append(currentTable.TableColumns, driverbase.ColumnInfo{
-			ColumnName:       tc.ColumnName,
-			OrdinalPosition:  &tc.OrdinalPosition,
-			Remarks:          driverbase.NullStringToPtr(tc.ColumnComment),
-			XdbcTypeName:     &tc.DataType,
-			XdbcNumPrecRadix: driverbase.NullInt16ToPtr(radix),
-			XdbcNullable:     driverbase.NullInt16ToPtr(nullable),
-			XdbcIsNullable:   &tc.IsNullable,
-			XdbcColumnDef:    driverbase.NullStringToPtr(tc.ColumnDefault),
-		})
+		if !colName.Valid {
+			continue
+		}
+
+		currentTable.TableColumns = append(currentTable.TableColumns,
+			buildColumnInfo(dataType.String, colType.String, colName.String, isNullable.String,
+				ordinalPosition.Int32, colComment, colDefault))
 	}
 
 	if err := rows.Err(); err != nil {
-		return nil, c.ErrorHelper.WrapIO(err, "error during table with columns iteration")
+		return nil, c.ErrorHelper.WrapIO(err, "error during objects iteration")
 	}
 
-	// TODO: Add constraint and foreign key metadata support
+	return buildResult(c, infos)
+}
 
-	return tables, err
+// buildColumnInfo constructs a ColumnInfo from raw MySQL column metadata.
+func buildColumnInfo(dataType, columnType, columnName, isNullable string, ordinalPosition int32, columnComment, columnDefault sql.NullString) driverbase.ColumnInfo {
+	var radix sql.NullInt16
+	var nullable sql.NullInt16
+
+	// Build the full type name including UNSIGNED if applicable
+	// Only check integer types to avoid false positives with enum/set value lists
+	xdbcTypeName := dataType
+	switch strings.ToUpper(dataType) {
+	case "TINYINT", "SMALLINT", "MEDIUMINT", "INT", "BIGINT":
+		if strings.Contains(strings.ToUpper(columnType), "UNSIGNED") {
+			xdbcTypeName = dataType + " UNSIGNED"
+		}
+	}
+
+	// Set numeric precision radix (MySQL doesn't store this directly)
+	switch strings.ToUpper(dataType) {
+	case "BIT":
+		radix = sql.NullInt16{Int16: 2, Valid: true}
+	case "TINYINT", "SMALLINT", "MEDIUMINT", "INT", "INTEGER", "BIGINT",
+		"DECIMAL", "DEC", "NUMERIC", "FIXED",
+		"FLOAT", "DOUBLE", "DOUBLE PRECISION", "REAL",
+		"YEAR":
+		radix = sql.NullInt16{Int16: 10, Valid: true}
+	default:
+		radix = sql.NullInt16{Valid: false}
+	}
+
+	// Set nullable information
+	switch isNullable {
+	case "YES":
+		nullable = sql.NullInt16{Int16: int16(driverbase.XdbcColumnNullable), Valid: true}
+	case "NO":
+		nullable = sql.NullInt16{Int16: int16(driverbase.XdbcColumnNoNulls), Valid: true}
+	}
+
+	return driverbase.ColumnInfo{
+		ColumnName:       columnName,
+		OrdinalPosition:  &ordinalPosition,
+		Remarks:          driverbase.NullStringToPtr(columnComment),
+		XdbcTypeName:     &xdbcTypeName,
+		XdbcNumPrecRadix: driverbase.NullInt16ToPtr(radix),
+		XdbcNullable:     driverbase.NullInt16ToPtr(nullable),
+		XdbcIsNullable:   &isNullable,
+		XdbcColumnDef:    driverbase.NullStringToPtr(columnDefault),
+	}
+}
+
+// placeholders returns a comma-separated string of n question marks.
+func placeholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strings.Repeat("?,", n-1) + "?"
+}
+
+// buildResult feeds GetObjectsInfo entries into BuildGetObjectsRecordReader.
+func buildResult(c *mysqlConnectionImpl, infos []driverbase.GetObjectsInfo) (array.RecordReader, error) {
+	ch := make(chan driverbase.GetObjectsInfo, len(infos))
+	for _, info := range infos {
+		ch <- info
+	}
+	close(ch)
+
+	errCh := make(chan error, 1)
+	close(errCh)
+
+	return driverbase.BuildGetObjectsRecordReader(c.Alloc, ch, errCh)
 }

@@ -1,4 +1,4 @@
-# Copyright (c) 2025 ADBC Drivers Contributors
+# Copyright (c) 2025-2026 ADBC Drivers Contributors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -13,11 +13,25 @@
 # limitations under the License.
 
 import argparse
+import functools
 from pathlib import Path
 
-import adbc_drivers_validation.generate_documentation as generate_documentation
+from adbc_drivers_validation import generate_documentation, model
 
 from . import mysql
+
+
+@functools.cache
+def get_quirks(version: str, *, vendor: str) -> model.DriverQuirks:
+    if vendor == "mysql" and version == "9.7":
+        return mysql.MySQLQuirks()
+    elif vendor == "databend" and version == mysql.DatabendQuirks.short_version:
+        return mysql.DatabendQuirks()
+    elif vendor not in ("mysql", "databend"):
+        raise ValueError(f"unsupported vendor: {vendor}")
+    else:
+        raise ValueError(f"unsupported {vendor} version: {version}")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -29,7 +43,9 @@ if __name__ == "__main__":
 
     reports = [report.resolve() for report in Path(".").glob("validation-report*.xml")]
     generate_documentation.generate(
-        mysql.get_quirks,
+        "mysql",
+        get_quirks,
+        [("mysql", "MySQL"), ("databend", "Databend")],
         reports,
         template,
         args.output.resolve(),

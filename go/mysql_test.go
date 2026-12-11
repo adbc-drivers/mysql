@@ -1,4 +1,4 @@
-// Copyright (c) 2025 ADBC Drivers Contributors
+// Copyright (c) 2025-2026 ADBC Drivers Contributors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,15 +20,20 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/adbc-drivers/driverbase-go/driverbase"
 	"github.com/adbc-drivers/driverbase-go/validation"
 	"github.com/apache/arrow-adbc/go/adbc"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/extensions"
+	"github.com/apache/arrow-go/v18/arrow/flight/flightsql"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -43,12 +48,12 @@ type MySQLQuirks struct {
 	mem *memory.CheckedAllocator
 }
 
-func (q *MySQLQuirks) SetupDriver(t *testing.T) adbc.Driver {
+func (q *MySQLQuirks) SetupDriver(t *testing.T) driverbase.DriverWithContext {
 	q.mem = memory.NewCheckedAllocator(memory.DefaultAllocator)
 	return mysql.NewDriver(q.mem)
 }
 
-func (q *MySQLQuirks) TearDownDriver(t *testing.T, _ adbc.Driver) {
+func (q *MySQLQuirks) TearDownDriver(t *testing.T, _ driverbase.DriverWithContext) {
 	q.mem.AssertSize(t, 0)
 }
 
@@ -126,7 +131,7 @@ func (q *MySQLQuirks) CreateSampleTable(tableName string, r arrow.RecordBatch) e
 			insertQuery.WriteString(tableName)
 			insertQuery.WriteString(" VALUES (")
 
-			values := make([]interface{}, r.NumCols())
+			values := make([]any, r.NumCols())
 			for col := range r.NumCols() {
 				column := r.Column(int(col))
 				if column.IsNull(int(row)) {
@@ -153,7 +158,7 @@ func (q *MySQLQuirks) CreateSampleTable(tableName string, r arrow.RecordBatch) e
 			}
 
 			// Build placeholders and collect non-null values for prepared statement
-			var queryParams []interface{}
+			var queryParams []any
 			for i, val := range values {
 				if i > 0 {
 					insertQuery.WriteString(", ")
@@ -177,20 +182,21 @@ func (q *MySQLQuirks) CreateSampleTable(tableName string, r arrow.RecordBatch) e
 	return nil
 }
 
-func (q *MySQLQuirks) DropTable(cnxn adbc.Connection, tblName string) error {
-	stmt, err := cnxn.NewStatement()
+func (q *MySQLQuirks) DropTable(cnxn adbc.ConnectionWithContext, tblName string) error {
+	ctx := context.Background()
+	stmt, err := cnxn.NewStatement(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() {
-		err = errors.Join(err, stmt.Close())
+		err = errors.Join(err, stmt.Close(ctx))
 	}()
 
-	if err = stmt.SetSqlQuery("DROP TABLE IF EXISTS " + tblName); err != nil {
+	if err = stmt.SetSqlQuery(ctx, "DROP TABLE IF EXISTS "+tblName); err != nil {
 		return err
 	}
 
-	_, err = stmt.ExecuteUpdate(context.Background())
+	_, err = stmt.ExecuteUpdate(ctx)
 	return err
 }
 
@@ -238,35 +244,42 @@ func (q *MySQLQuirks) SupportsConcurrentStatements() bool          { return fals
 func (q *MySQLQuirks) SupportsCurrentCatalogSchema() bool          { return true }
 func (q *MySQLQuirks) SupportsExecuteSchema() bool                 { return true }
 func (q *MySQLQuirks) SupportsGetSetOptions() bool                 { return true }
+func (q *MySQLQuirks) SupportsGetTableSchema() bool                { return true }
 func (q *MySQLQuirks) SupportsPartitionedData() bool               { return false }
 func (q *MySQLQuirks) SupportsStatistics() bool                    { return false }
-func (q *MySQLQuirks) SupportsTransactions() bool                  { return false }
+func (q *MySQLQuirks) SupportsTransactions() bool                  { return true }
 func (q *MySQLQuirks) SupportsGetParameterSchema() bool            { return false }
 func (q *MySQLQuirks) SupportsDynamicParameterBinding() bool       { return true }
 func (q *MySQLQuirks) SupportsErrorIngestIncompatibleSchema() bool { return true }
 func (q *MySQLQuirks) Catalog() string                             { return "db" }
 func (q *MySQLQuirks) DBSchema() string                            { return "" }
 
-func (q *MySQLQuirks) GetMetadata(code adbc.InfoCode) interface{} {
+func (q *MySQLQuirks) GetMetadata(code adbc.InfoCode) any {
 	switch code {
 	case adbc.InfoDriverName:
 		return "ADBC Driver Foundry Driver for MySQL"
 	case adbc.InfoDriverVersion:
 		return "(unknown or development build)"
 	case adbc.InfoDriverArrowVersion:
-		return "(unknown or development build)"
+		return "v18.9.0"
 	case adbc.InfoVendorVersion:
-		return "9.4.0 (MySQL Community Server - GPL)"
+		return regexp.MustCompile(`9\.7\.[0-9] \(MySQL Community Server - GPL\)`)
 	case adbc.InfoVendorArrowVersion:
 		return "(unknown or development build)"
 	case adbc.InfoDriverADBCVersion:
 		return adbc.AdbcVersion1_1_0
+	case adbc.InfoCode(flightsql.SqlInfoCatalogTerm):
+		return "database"
+	case adbc.InfoCode(flightsql.SqlInfoSchemaTerm):
+		return ""
 	case adbc.InfoVendorName:
 		return "MySQL"
 	case adbc.InfoVendorSql:
 		return true
 	case adbc.InfoVendorSubstrait:
-		return false
+		return true
+	case adbc.InfoCode(504): // SQL_IDENTIFIER_QUOTE_CHAR
+		return "`"
 	}
 	return nil
 }
@@ -293,9 +306,15 @@ func (s *MySQLStatementTests) TestSqlIngestErrors() {
 // This is the primary test that validates ADBC specification compliance
 func TestValidation(t *testing.T) {
 	withQuirks(t, func(q *MySQLQuirks) {
-		suite.Run(t, &validation.DatabaseTests{Quirks: q})
-		suite.Run(t, &validation.ConnectionTests{Quirks: q})
-		suite.Run(t, &validation.StatementTests{Quirks: q})
+		t.Run("Database", func(t *testing.T) {
+			suite.Run(t, &validation.DatabaseTests{Quirks: q})
+		})
+		t.Run("Connection", func(t *testing.T) {
+			suite.Run(t, &validation.ConnectionTests{Quirks: q})
+		})
+		t.Run("Statement", func(t *testing.T) {
+			suite.Run(t, &validation.StatementTests{Quirks: q})
+		})
 	})
 }
 
@@ -307,30 +326,30 @@ type MySQLTests struct {
 	Quirks *MySQLQuirks
 
 	ctx    context.Context
-	driver adbc.Driver
-	db     adbc.Database
-	cnxn   adbc.Connection
-	stmt   adbc.Statement
+	driver driverbase.DriverWithContext
+	db     adbc.DatabaseWithContext
+	cnxn   adbc.ConnectionWithContext
+	stmt   adbc.StatementWithContext
 }
 
 func (s *MySQLTests) SetupTest() {
 	var err error
 	s.ctx = context.Background()
 	s.driver = s.Quirks.SetupDriver(s.T())
-	s.db, err = s.driver.NewDatabase(s.Quirks.DatabaseOptions())
+	s.db, err = s.driver.NewDatabaseWithContext(s.ctx, s.Quirks.DatabaseOptions())
 	s.NoError(err)
 	s.cnxn, err = s.db.Open(s.ctx)
 	s.NoError(err)
-	s.stmt, err = s.cnxn.NewStatement()
+	s.stmt, err = s.cnxn.NewStatement(s.ctx)
 	s.NoError(err)
 }
 
 func (s *MySQLTests) TearDownTest() {
-	s.NoError(s.stmt.Close())
-	s.NoError(s.cnxn.Close())
+	s.NoError(s.stmt.Close(s.ctx))
+	s.NoError(s.cnxn.Close(s.ctx))
 	s.Quirks.TearDownDriver(s.T(), s.driver)
 	s.cnxn = nil
-	s.NoError(s.db.Close())
+	s.NoError(s.db.Close(s.ctx))
 	s.db = nil
 	s.driver = nil
 }
@@ -344,7 +363,7 @@ type selectCase struct {
 
 func (s *MySQLTests) TestSelect() {
 	// Create test table with various MySQL types including spatial
-	s.NoError(s.stmt.SetSqlQuery(`
+	s.NoError(s.stmt.SetSqlQuery(s.ctx, `
 		CREATE TEMPORARY TABLE test_types (
 			bool_col TINYINT(1),
 			tinyint_col TINYINT,
@@ -358,21 +377,26 @@ func (s *MySQLTests) TestSelect() {
 			point_col POINT,
 			polygon_col POLYGON,
 			geometry_col GEOMETRY,
-			bit_col BIT(8)
+			bit_col BIT(8),
+			utinyint_col TINYINT UNSIGNED,
+			usmallint_col SMALLINT UNSIGNED,
+			uint_col INT UNSIGNED,
+			ubigint_col BIGINT UNSIGNED
 		)
 	`))
 	_, err := s.stmt.ExecuteUpdate(s.ctx)
 	s.NoError(err)
 
 	// Insert test data including spatial data
-	s.NoError(s.stmt.SetSqlQuery(`
+	s.NoError(s.stmt.SetSqlQuery(s.ctx, `
 		INSERT INTO test_types VALUES (
 			1, 42, 12345, 9876543210, 3.25, 6.75, 'hello world',
 			'{"key": "value", "number": 42}', 'active',
 			ST_GeomFromText('POINT(1 2)'),
 			ST_GeomFromText('POLYGON((0 0, 0 3, 3 3, 3 0, 0 0))'),
 			ST_GeomFromText('LINESTRING(0 0, 1 1, 2 2)'),
-			b'10101010'
+			b'10101010',
+			200, 60000, 3000000000, 10000000000000000000
 		)
 	`))
 	_, err = s.stmt.ExecuteUpdate(s.ctx)
@@ -595,9 +619,73 @@ func (s *MySQLTests) TestSelect() {
 			}, nil),
 			expected: `[{"bitvalue": "qg=="}]`,
 		},
+		{
+			name:  "unsigned_tinyint",
+			query: "SELECT utinyint_col AS value FROM test_types",
+			schema: arrow.NewSchema([]arrow.Field{
+				{
+					Name:     "value",
+					Type:     arrow.PrimitiveTypes.Uint8,
+					Nullable: true,
+					Metadata: arrow.MetadataFrom(map[string]string{
+						"sql.column_name":        "value",
+						"sql.database_type_name": "TINYINT UNSIGNED",
+					}),
+				},
+			}, nil),
+			expected: `[{"value": 200}]`,
+		},
+		{
+			name:  "unsigned_smallint",
+			query: "SELECT usmallint_col AS value FROM test_types",
+			schema: arrow.NewSchema([]arrow.Field{
+				{
+					Name:     "value",
+					Type:     arrow.PrimitiveTypes.Uint16,
+					Nullable: true,
+					Metadata: arrow.MetadataFrom(map[string]string{
+						"sql.column_name":        "value",
+						"sql.database_type_name": "SMALLINT UNSIGNED",
+					}),
+				},
+			}, nil),
+			expected: `[{"value": 60000}]`,
+		},
+		{
+			name:  "unsigned_int",
+			query: "SELECT uint_col AS value FROM test_types",
+			schema: arrow.NewSchema([]arrow.Field{
+				{
+					Name:     "value",
+					Type:     arrow.PrimitiveTypes.Uint32,
+					Nullable: true,
+					Metadata: arrow.MetadataFrom(map[string]string{
+						"sql.column_name":        "value",
+						"sql.database_type_name": "INT UNSIGNED",
+					}),
+				},
+			}, nil),
+			expected: `[{"value": 3000000000}]`,
+		},
+		{
+			name:  "unsigned_bigint",
+			query: "SELECT ubigint_col AS value FROM test_types",
+			schema: arrow.NewSchema([]arrow.Field{
+				{
+					Name:     "value",
+					Type:     arrow.PrimitiveTypes.Uint64,
+					Nullable: true,
+					Metadata: arrow.MetadataFrom(map[string]string{
+						"sql.column_name":        "value",
+						"sql.database_type_name": "BIGINT UNSIGNED",
+					}),
+				},
+			}, nil),
+			expected: `[{"value": 10000000000000000000}]`,
+		},
 	} {
 		s.Run(testCase.name, func() {
-			s.NoError(s.stmt.SetSqlQuery(testCase.query))
+			s.NoError(s.stmt.SetSqlQuery(s.ctx, testCase.query))
 
 			rdr, rows, err := s.stmt.ExecuteQuery(s.ctx)
 			s.NoError(err)
@@ -624,13 +712,14 @@ func (s *MySQLTests) TestSelect() {
 
 type MySQLTestSuite struct {
 	suite.Suite
+
 	dsn    string
 	mem    *memory.CheckedAllocator
 	ctx    context.Context
-	driver adbc.Driver
-	db     adbc.Database
-	cnxn   adbc.Connection
-	stmt   adbc.Statement
+	driver driverbase.DriverWithContext
+	db     adbc.DatabaseWithContext
+	cnxn   adbc.ConnectionWithContext
+	stmt   adbc.StatementWithContext
 }
 
 func (s *MySQLTestSuite) SetupSuite() {
@@ -644,7 +733,7 @@ func (s *MySQLTestSuite) SetupSuite() {
 	s.mem = memory.NewCheckedAllocator(memory.DefaultAllocator)
 
 	s.driver = mysql.NewDriver(s.mem)
-	s.db, err = s.driver.NewDatabase(map[string]string{
+	s.db, err = s.driver.NewDatabaseWithContext(s.ctx, map[string]string{
 		adbc.OptionKeyURI: s.dsn,
 	})
 	s.NoError(err)
@@ -652,21 +741,41 @@ func (s *MySQLTestSuite) SetupSuite() {
 	s.cnxn, err = s.db.Open(s.ctx)
 	s.NoError(err)
 
-	s.stmt, err = s.cnxn.NewStatement()
+	s.stmt, err = s.cnxn.NewStatement(s.ctx)
 	s.NoError(err)
 }
 
 func (s *MySQLTestSuite) TearDownSuite() {
 	if s.stmt != nil {
-		s.NoError(s.stmt.Close())
+		s.NoError(s.stmt.Close(s.ctx))
 	}
 	if s.cnxn != nil {
-		s.NoError(s.cnxn.Close())
+		s.NoError(s.cnxn.Close(s.ctx))
 	}
 	if s.db != nil {
-		s.NoError(s.db.Close())
+		s.NoError(s.db.Close(s.ctx))
 	}
 	s.mem.AssertSize(s.T(), 0)
+}
+
+func (s *MySQLTestSuite) TestCancelStreamingQuery() {
+	stmt, err := s.cnxn.NewStatement(s.ctx)
+	s.Require().NoError(err)
+	defer func() { s.NoError(stmt.Close(s.ctx)) }()
+	s.Require().NoError(stmt.SetOption(s.ctx, "adbc.statement.batch_size", "1"))
+	s.Require().NoError(stmt.SetSqlQuery(s.ctx, `WITH RECURSIVE seq(n) AS (
+ SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 512)
+ SELECT REPEAT('x',4096), IF(n=512,SLEEP(30),0) FROM seq`))
+	rdr, _, err := stmt.ExecuteQuery(s.ctx)
+	s.Require().NoError(err)
+	defer rdr.Release()
+	s.Require().True(rdr.Next())
+	s.Require().NoError(stmt.(driverbase.StatementCanceler).Cancel(s.ctx))
+	for rdr.Next() {
+	}
+	var status adbc.Error
+	s.Require().ErrorAs(rdr.Err(), &status)
+	s.Equal(adbc.StatusCancelled, status.Code)
 }
 
 func (s *MySQLTestSuite) TestBulkIngestManyColumns() {
@@ -675,7 +784,7 @@ func (s *MySQLTestSuite) TestBulkIngestManyColumns() {
 	tableName := "bulk_ingest_wide"
 
 	// Drop the table if it exists
-	s.NoError(s.stmt.SetSqlQuery("DROP TABLE IF EXISTS `" + tableName + "`"))
+	s.NoError(s.stmt.SetSqlQuery(s.ctx, "DROP TABLE IF EXISTS `"+tableName+"`"))
 	_, err := s.stmt.ExecuteUpdate(s.ctx)
 	s.Require().NoError(err)
 
@@ -702,11 +811,11 @@ func (s *MySQLTestSuite) TestBulkIngestManyColumns() {
 
 	// Ingest — this would fail before the fix because
 	// 1000 (default batch size) * 100 columns = 100,000 placeholders > 65,535 limit
-	stmt, err := s.cnxn.NewStatement()
+	stmt, err := s.cnxn.NewStatement(s.ctx)
 	s.Require().NoError(err)
-	defer func() { s.NoError(stmt.Close()) }()
+	defer func() { s.NoError(stmt.Close(s.ctx)) }()
 
-	s.Require().NoError(stmt.SetOption(adbc.OptionKeyIngestTargetTable, tableName))
+	s.Require().NoError(stmt.SetOption(s.ctx, adbc.OptionKeyIngestTargetTable, tableName))
 	s.Require().NoError(stmt.Bind(s.ctx, batch))
 
 	affected, err := stmt.ExecuteUpdate(s.ctx)
@@ -716,7 +825,7 @@ func (s *MySQLTestSuite) TestBulkIngestManyColumns() {
 	}
 
 	// Verify the data was ingested correctly
-	s.Require().NoError(stmt.SetSqlQuery("SELECT COUNT(*) FROM `" + tableName + "`"))
+	s.Require().NoError(stmt.SetSqlQuery(s.ctx, "SELECT COUNT(*) FROM `"+tableName+"`"))
 	rdr, _, err := stmt.ExecuteQuery(s.ctx)
 	s.Require().NoError(err)
 	defer rdr.Release()
@@ -724,6 +833,219 @@ func (s *MySQLTestSuite) TestBulkIngestManyColumns() {
 	s.Require().True(rdr.Next())
 	count := rdr.RecordBatch().Column(0).(*array.Int64).Value(0)
 	s.EqualValues(numRows, count)
+}
+
+func (s *MySQLTestSuite) TestUnsignedBigintPrepared() {
+	// With a prepared statement, go-sql-driver/mysql uses the binary protocol
+	// and returns BIGINT UNSIGNED values above math.MaxInt64 as []byte
+	for _, testCase := range []struct {
+		name     string
+		query    string
+		expected []uint64
+	}{
+		{
+			name:     "max_int64",
+			query:    "SELECT CAST(9223372036854775807 AS UNSIGNED) AS value",
+			expected: []uint64{math.MaxInt64},
+		},
+		{
+			name:     "above_max_int64",
+			query:    "SELECT CAST(9223372036854775808 AS UNSIGNED) AS value",
+			expected: []uint64{math.MaxInt64 + 1},
+		},
+		{
+			name:     "max_uint64",
+			query:    "SELECT CAST(18446744073709551615 AS UNSIGNED) AS value",
+			expected: []uint64{math.MaxUint64},
+		},
+		{
+			name:     "bitwise_not",
+			query:    "SELECT ~2 AS value",
+			expected: []uint64{math.MaxUint64 - 2},
+		},
+	} {
+		s.Run(testCase.name, func() {
+			stmt, err := s.cnxn.NewStatement(s.ctx)
+			s.Require().NoError(err)
+			defer func() { s.NoError(stmt.Close(s.ctx)) }()
+
+			s.Require().NoError(stmt.SetSqlQuery(s.ctx, testCase.query))
+			s.Require().NoError(stmt.Prepare(s.ctx))
+
+			rdr, _, err := stmt.ExecuteQuery(s.ctx)
+			s.Require().NoError(err)
+			defer rdr.Release()
+
+			s.Require().Truef(rdr.Next(), "no record, error? %s", rdr.Err())
+			col, ok := rdr.RecordBatch().Column(0).(*array.Uint64)
+			s.Require().Truef(ok, "expected uint64 column, got %s", rdr.RecordBatch().Column(0).DataType())
+			s.Equal(testCase.expected, col.Uint64Values())
+
+			s.False(rdr.Next())
+			s.NoError(rdr.Err())
+		})
+	}
+}
+
+func (s *MySQLTestSuite) TestZeroDatetimeBehaviorOptions() {
+	db, err := s.driver.NewDatabaseWithContext(s.ctx, map[string]string{
+		adbc.OptionKeyURI:                   s.dsn,
+		mysql.OptionKeyZeroDatetimeBehavior: mysql.OptionValueZeroDatetimeBehaviorConvertToNull,
+	})
+	s.Require().NoError(err)
+	defer func() { s.NoError(db.Close(s.ctx)) }()
+
+	dbOptions := db.(adbc.GetSetOptionsWithContext)
+	value, err := dbOptions.GetOption(s.ctx, mysql.OptionKeyZeroDatetimeBehavior)
+	s.Require().NoError(err)
+	s.Equal(mysql.OptionValueZeroDatetimeBehaviorError, value)
+
+	cnxn, err := db.Open(s.ctx)
+	s.Require().NoError(err)
+	defer func() { s.NoError(cnxn.Close(s.ctx)) }()
+
+	cnxnOptions := cnxn.(adbc.GetSetOptionsWithContext)
+	value, err = cnxnOptions.GetOption(s.ctx, mysql.OptionKeyZeroDatetimeBehavior)
+	s.Require().NoError(err)
+	s.Equal(mysql.OptionValueZeroDatetimeBehaviorError, value)
+
+	stmt, err := cnxn.NewStatement(s.ctx)
+	s.Require().NoError(err)
+	defer func() { s.NoError(stmt.Close(s.ctx)) }()
+
+	stmtOptions := stmt.(adbc.GetSetOptionsWithContext)
+	value, err = stmtOptions.GetOption(s.ctx, mysql.OptionKeyZeroDatetimeBehavior)
+	s.Require().NoError(err)
+	s.Equal(mysql.OptionValueZeroDatetimeBehaviorError, value)
+
+	s.Require().NoError(cnxnOptions.SetOption(s.ctx, mysql.OptionKeyZeroDatetimeBehavior, mysql.OptionValueZeroDatetimeBehaviorConvertToNull))
+	stmtAfterConnectionChange, err := cnxn.NewStatement(s.ctx)
+	s.Require().NoError(err)
+	defer func() { s.NoError(stmtAfterConnectionChange.Close(s.ctx)) }()
+
+	value, err = stmtAfterConnectionChange.(adbc.GetSetOptionsWithContext).GetOption(s.ctx, mysql.OptionKeyZeroDatetimeBehavior)
+	s.Require().NoError(err)
+	s.Equal(mysql.OptionValueZeroDatetimeBehaviorConvertToNull, value)
+
+	s.Require().NoError(stmtOptions.SetOption(s.ctx, mysql.OptionKeyZeroDatetimeBehavior, mysql.OptionValueZeroDatetimeBehaviorConvertToNull))
+	value, err = stmtOptions.GetOption(s.ctx, mysql.OptionKeyZeroDatetimeBehavior)
+	s.Require().NoError(err)
+	s.Equal(mysql.OptionValueZeroDatetimeBehaviorConvertToNull, value)
+
+	value, err = cnxnOptions.GetOption(s.ctx, mysql.OptionKeyZeroDatetimeBehavior)
+	s.Require().NoError(err)
+	s.Equal(mysql.OptionValueZeroDatetimeBehaviorConvertToNull, value)
+}
+
+func (s *MySQLTestSuite) TestZeroDatetimeBehaviorInvalidOptionValues() {
+	dbOptions := s.db.(adbc.GetSetOptionsWithContext)
+	cnxnOptions := s.cnxn.(adbc.GetSetOptionsWithContext)
+	stmtOptions := s.stmt.(adbc.GetSetOptionsWithContext)
+
+	err := dbOptions.SetOption(s.ctx, mysql.OptionKeyZeroDatetimeBehavior, "invalid")
+	s.Require().Error(err)
+	var adbcErr adbc.Error
+	s.Require().Truef(errors.As(err, &adbcErr), "expected ADBC error, got %T: %v", err, err)
+	s.Equal(adbc.StatusInvalidArgument, adbcErr.Code)
+
+	err = cnxnOptions.SetOption(s.ctx, mysql.OptionKeyZeroDatetimeBehavior, "invalid")
+	s.Require().Error(err)
+	adbcErr = adbc.Error{}
+	s.Require().Truef(errors.As(err, &adbcErr), "expected ADBC error, got %T: %v", err, err)
+	s.Equal(adbc.StatusInvalidArgument, adbcErr.Code)
+
+	err = stmtOptions.SetOption(s.ctx, mysql.OptionKeyZeroDatetimeBehavior, "invalid")
+	s.Require().Error(err)
+	adbcErr = adbc.Error{}
+	s.Require().Truef(errors.As(err, &adbcErr), "expected ADBC error, got %T: %v", err, err)
+	s.Equal(adbc.StatusInvalidArgument, adbcErr.Code)
+}
+
+func (s *MySQLTestSuite) TestZeroDatetimeBehaviorQuery() {
+	stmt, err := s.cnxn.NewStatement(s.ctx)
+	s.Require().NoError(err)
+	defer func() { s.NoError(stmt.Close(s.ctx)) }()
+
+	s.Require().NoError(stmt.SetSqlQuery(s.ctx, "SET @adbc_old_sql_mode = @@SESSION.sql_mode"))
+	_, err = stmt.ExecuteUpdate(s.ctx)
+	s.Require().NoError(err)
+	s.Require().NoError(stmt.SetSqlQuery(s.ctx, "SET SESSION sql_mode = ''"))
+	_, err = stmt.ExecuteUpdate(s.ctx)
+	s.Require().NoError(err)
+	defer func() {
+		s.NoError(stmt.SetSqlQuery(s.ctx, "SET SESSION sql_mode = @adbc_old_sql_mode"))
+		_, err := stmt.ExecuteUpdate(s.ctx)
+		s.NoError(err)
+	}()
+
+	s.Require().NoError(stmt.SetSqlQuery(s.ctx, "DROP TEMPORARY TABLE IF EXISTS zero_datetime_values"))
+	_, err = stmt.ExecuteUpdate(s.ctx)
+	s.Require().NoError(err)
+	defer func() {
+		s.NoError(stmt.SetSqlQuery(s.ctx, "DROP TEMPORARY TABLE IF EXISTS zero_datetime_values"))
+		_, err := stmt.ExecuteUpdate(s.ctx)
+		s.NoError(err)
+	}()
+
+	s.Require().NoError(stmt.SetSqlQuery(s.ctx, `
+		CREATE TEMPORARY TABLE zero_datetime_values (
+			id INT NOT NULL,
+			date_col DATE NULL,
+			datetime_col DATETIME NULL
+		)
+	`))
+	_, err = stmt.ExecuteUpdate(s.ctx)
+	s.Require().NoError(err)
+
+	s.Require().NoError(stmt.SetSqlQuery(s.ctx, `
+		INSERT INTO zero_datetime_values (id, date_col, datetime_col) VALUES
+			(0, '0000-00-00', '0000-00-00 03:04:05'),
+			(1, '0000-01-02', '0000-01-02 03:04:05'),
+			(2, '2026-00-02', '2026-00-02 03:04:05'),
+			(3, '2026-07-00', '2026-07-00 03:04:05'),
+			(4, '2026-07-08', '2026-07-08 12:34:56')
+	`))
+	_, err = stmt.ExecuteUpdate(s.ctx)
+	s.Require().NoError(err)
+
+	s.Require().NoError(stmt.SetSqlQuery(s.ctx, "SELECT date_col FROM zero_datetime_values ORDER BY id"))
+	rdr, _, err := stmt.ExecuteQuery(s.ctx)
+	s.Require().NoError(err)
+	defer rdr.Release()
+
+	s.False(rdr.Next())
+	err = rdr.Err()
+	s.Require().Error(err)
+	var adbcErr adbc.Error
+	s.Require().Truef(errors.As(err, &adbcErr), "expected ADBC error, got %T: %v", err, err)
+	s.Equal(adbc.StatusInvalidData, adbcErr.Code)
+
+	s.Require().NoError(stmt.SetOption(s.ctx, mysql.OptionKeyZeroDatetimeBehavior, mysql.OptionValueZeroDatetimeBehaviorConvertToNull))
+	s.Require().NoError(stmt.SetSqlQuery(s.ctx, "SELECT date_col, datetime_col FROM zero_datetime_values ORDER BY id"))
+	rdr, _, err = stmt.ExecuteQuery(s.ctx)
+	s.Require().NoError(err)
+	defer rdr.Release()
+
+	s.Require().True(rdr.Next())
+	rec := rdr.RecordBatch()
+	s.Require().EqualValues(5, rec.NumRows())
+
+	dateCol := rec.Column(0).(*array.Date32)
+	datetimeCol := rec.Column(1).(*array.Timestamp)
+	for i := range 4 {
+		s.True(dateCol.IsNull(i))
+		s.True(datetimeCol.IsNull(i))
+	}
+
+	s.False(dateCol.IsNull(4))
+	s.Equal(arrow.Date32FromTime(time.Date(2026, 7, 8, 0, 0, 0, 0, time.UTC)), dateCol.Value(4))
+
+	s.False(datetimeCol.IsNull(4))
+	timestampType := datetimeCol.DataType().(*arrow.TimestampType)
+	s.Equal(time.Date(2026, 7, 8, 12, 34, 56, 0, time.UTC), datetimeCol.Value(4).ToTime(timestampType.Unit))
+
+	s.False(rdr.Next())
+	s.NoError(rdr.Err())
 }
 
 func TestMySQLTypeTests(t *testing.T) {
@@ -738,6 +1060,30 @@ func TestMySQLTypeTests(t *testing.T) {
 
 func TestMySQLIntegrationSuite(t *testing.T) {
 	suite.Run(t, new(MySQLTestSuite))
+}
+
+func TestInvalidURIDoesNotExposeSecrets(t *testing.T) {
+	const password = "uri-password-sentinel"
+	const token = "uri-token-sentinel"
+	for _, tc := range []struct{ name, uri, diagnostic string }{
+		{"escape", "mysql://user:" + password + "@localhost/db%zz?token=" + token, "invalid URL escape"},
+		{"port", "mysql://user:" + password + "@localhost:invalid/db?token=" + token, "invalid port"},
+		{"missing userinfo separator and host", "mysql://user:" + password + "/db?token=" + token, "invalid port"},
+		{"hostname", "mysql://user:" + password + "@/db?token=" + token, "missing hostname in URI"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			drv := mysql.NewDriver(memory.DefaultAllocator)
+			db, err := drv.NewDatabaseWithContext(context.Background(), map[string]string{adbc.OptionKeyURI: tc.uri})
+			if db != nil {
+				defer func() { require.NoError(t, db.Close(context.Background())) }()
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.diagnostic)
+			assert.NotContains(t, err.Error(), password)
+			assert.NotContains(t, err.Error(), token)
+			assert.NotContains(t, err.Error(), tc.uri)
+		})
+	}
 }
 
 // TestURIParsing tests the parseToMySQLDSN function with various URI formats

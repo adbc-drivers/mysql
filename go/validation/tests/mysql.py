@@ -1,4 +1,4 @@
-# Copyright (c) 2025 ADBC Drivers Contributors
+# Copyright (c) 2025-2026 ADBC Drivers Contributors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import functools
+import re
 from pathlib import Path
 
 from adbc_drivers_validation import model, quirks
@@ -23,18 +24,18 @@ class MySQLQuirks(model.DriverQuirks):
     driver = "adbc_driver_mysql"
     driver_name = "ADBC Driver Foundry Driver for MySQL"
     vendor_name = "MySQL"
-    vendor_version = "9.4.0 (MySQL Community Server - GPL)"
-    short_version = "9.4"
+    vendor_version = re.compile(r"9\.7\.[0-9] \(MySQL Community Server - GPL\)")
+    short_version = "9.7"
     features = model.DriverFeatures(
         connection_get_table_schema=True,
-        connection_transactions=False,
+        connection_transactions=True,
         get_objects=True,
         get_objects_constraints_foreign=False,
         get_objects_constraints_primary=False,
         get_objects_constraints_unique=False,
         statement_bind=True,
         statement_bulk_ingest=True,
-        statement_bulk_ingest_catalog=False,
+        statement_bulk_ingest_catalog=True,
         statement_bulk_ingest_schema=False,
         statement_bulk_ingest_temporary=True,
         statement_execute_schema=True,
@@ -45,6 +46,12 @@ class MySQLQuirks(model.DriverQuirks):
         quirk_bulk_ingest_temporary_shares_namespace=True,
         current_catalog="db",  # MySQL treats databases as catalogs (also JDBC behavior)
         current_schema="",  # getSchemas() returns empty - no schema concept (also JDBC behavior)
+        secondary_catalog="secondary",
+        secondary_catalog_schema="",
+        supported_info_fields={
+            "sql_schema_term": "",
+            "sql_catalog_term": "database",
+        },
         supported_xdbc_fields=[],
     )
     setup = model.DriverSetup(
@@ -57,7 +64,7 @@ class MySQLQuirks(model.DriverQuirks):
 
     @property
     def queries_paths(self) -> tuple[Path]:
-        return (Path(__file__).parent.parent / "queries",)
+        return (Path(__file__).parent.parent / "queries/mysql",)
 
     def bind_parameter(self, index: int) -> str:
         return "?"
@@ -75,6 +82,13 @@ class MySQLQuirks(model.DriverQuirks):
             and table_name.lower() in error_str
         )
 
+    def query_override(self, context: str, default: str) -> str:
+        if context == "TestStatement.sample_table":
+            return "CREATE TABLE `sample_table` (id INT, value TEXT)"
+        if context == "TestConnection.test_get_table_schema_catalog":
+            return default.replace("VARCHAR", "VARCHAR(255)")
+        return super().query_override(context, default)
+
     def quote_one_identifier(self, identifier: str) -> str:
         identifier = identifier.replace("`", "``")
         return f"`{identifier}`"
@@ -82,13 +96,74 @@ class MySQLQuirks(model.DriverQuirks):
     def split_statement(self, statement: str) -> list[str]:
         return quirks.split_statement(statement)
 
-    def qualify_temp_table(self, _cursor, name: str) -> str:
-        return name
+    def qualify_temp_table(self, _cursor, name: str) -> list[str]:
+        return [name]
+
+
+class MariaDBQuirks(MySQLQuirks):
+    name = "mariadb"
+    vendor_version = "12.2.2-MariaDB-ubu2404 (mariadb.org binary distribution)"
+    short_version = "12.2"
+
+    setup = model.DriverSetup(
+        database={
+            "uri": model.FromEnv("MARIADB_DSN"),
+        },
+        connection={},
+        statement={},
+    )
+
+    @property
+    def queries_paths(self) -> tuple[Path]:
+        return super().queries_paths + (
+            Path(__file__).parent.parent / "queries/mariadb",
+        )
+
+
+class DatabendQuirks(MySQLQuirks):
+    name = "databend"
+    vendor_name = "Databend"
+    short_version = "1.2.881"
+    vendor_version = re.compile(rf"v{re.escape(short_version)}(?:[-+].*)?\Z")
+    # Databend's MySQL wire protocol does not support prepared statements,
+    # so bind-based validation cases must be skipped. The current driver also
+    # uses prepared/parameterized statements for table schema lookup and bulk
+    # ingest, and the shared GetObjects fixtures depend on ingest for setup, so
+    # those capabilities have to be disabled in validation too.
+    features = MySQLQuirks.features.with_values(
+        connection_get_table_schema=False,
+        get_objects=False,
+        statement_bind=False,
+        statement_bulk_ingest=False,
+        statement_bulk_ingest_catalog=False,
+        statement_bulk_ingest_temporary=False,
+        statement_execute_schema=False,
+        statement_prepare=False,
+        quirk_statement_rows_affected_dml_returns_zero=True,
+        current_catalog="default",
+    )
+
+    setup = model.DriverSetup(
+        database={
+            "uri": model.FromEnv("DATABEND_DSN"),
+            "mysql.vendor": "databend",
+        },
+        connection={},
+        statement={},
+    )
+
+    @property
+    def queries_paths(self) -> tuple[Path]:
+        return (Path(__file__).parent.parent / "queries/databend",)
 
 
 @functools.cache
-def get_quirks(version: str) -> model.DriverQuirks:
-    if version == "9.4":
+def get_quirks(test_config: str) -> model.DriverQuirks:
+    if test_config == "mysql":
         return MySQLQuirks()
+    elif test_config == "mariadb":
+        return MariaDBQuirks()
+    elif test_config == "databend":
+        return DatabendQuirks()
     else:
-        raise ValueError(f"unsupported MySQL version: {version}")
+        raise ValueError(f"unsupported test config: {test_config}")

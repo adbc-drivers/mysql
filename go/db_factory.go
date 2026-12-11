@@ -17,11 +17,13 @@ package mysql
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"log/slog"
-	"net/url"
 	"strings"
+	"time"
 
+	"github.com/adbc-drivers/driverbase-go/driverbase"
 	"github.com/adbc-drivers/driverbase-go/sqlwrapper"
 	"github.com/apache/arrow-adbc/go/adbc"
 	"github.com/go-sql-driver/mysql"
@@ -36,50 +38,102 @@ func NewMySQLDBFactory() *MySQLDBFactory {
 	return &MySQLDBFactory{}
 }
 
-// CreateDB creates a *sql.DB using sql.Open with a MySQL-specific DSN.
+// databaseConnector exposes the configured connector through sql.DB.Driver().
+type databaseConnector struct{ driver.Connector }
+
+func (c databaseConnector) Driver() driver.Driver { return c }
+func (c databaseConnector) Open(dsn string) (driver.Conn, error) {
+	return c.Connector.Driver().Open(dsn)
+}
+
+// CreateDB creates a pool using the configured MySQL connector.
 func (f *MySQLDBFactory) CreateDB(ctx context.Context, driverName string, opts map[string]string, logger *slog.Logger) (*sql.DB, error) {
 	dsn, err := f.BuildMySQLDSN(opts)
 	if err != nil {
 		return nil, err
 	}
 
-	// Force UTC timezone for all connections to ensure consistent timestamp handling.
-	dsn, err = f.forceUTCTimezone(dsn, logger)
+	// Use UTC client-side parsing for all backends, and set a session timezone
+	// parameter only for MySQL-compatible backends that support it.
+	dsn, err = f.applyUTCSettings(dsn, opts[OptionKeyVendor], logger)
 	if err != nil {
 		return nil, err
 	}
 
-	return sql.Open(driverName, dsn)
+	var connector driver.Connector
+	// An empty token is an error, so it can't fall back to password authentication
+	if token, ok := opts[OptionKeyOIDCToken]; ok {
+		connector, err = connectorWithOIDCToken(dsn, token)
+	} else {
+		connector, err = (mysql.MySQLDriver{}).OpenConnector(dsn)
+	}
+	if err != nil {
+		return nil, err
+	}
+	db := sql.OpenDB(databaseConnector{connector})
+	db.SetMaxIdleConns(0)
+	return db, nil
 }
 
-// forceUTCTimezone parses the DSN and overrides the time_zone and loc parameters to UTC
-func (f *MySQLDBFactory) forceUTCTimezone(dsn string, logger *slog.Logger) (string, error) {
+// connectorWithOIDCToken builds a connector that authenticates with an OpenID Connect
+// token. A DSN can't hold the token, so it's set on the parsed config.
+func connectorWithOIDCToken(dsn, token string) (driver.Connector, error) {
 	cfg, err := mysql.ParseDSN(dsn)
 	if err != nil {
-		return "", fmt.Errorf("failed to parse DSN for timezone override: %v", err)
+		return nil, fmt.Errorf("failed to parse DSN for OpenID Connect authentication: %w", err)
+	}
+	// The token is a bearer credential, so it must only be sent to a server
+	// whose identity has been verified.
+	if cfg.TLS == nil {
+		return nil, fmt.Errorf("%s requires TLS, set tls=true in the URI", OptionKeyOIDCToken)
+	}
+	if cfg.TLS.InsecureSkipVerify && cfg.TLS.VerifyConnection == nil && cfg.TLS.VerifyPeerCertificate == nil {
+		return nil, fmt.Errorf("%s requires TLS with server verification, tls=skip-verify and tls=preferred are not supported", OptionKeyOIDCToken)
+	}
+	if err := cfg.Apply(mysql.OIDCToken(token)); err != nil {
+		return nil, fmt.Errorf("invalid %s: %w", OptionKeyOIDCToken, err)
 	}
 
-	if existingTz, exists := cfg.Params["time_zone"]; exists && existingTz != "'+00:00'" && existingTz != "'UTC'" {
-		if logger != nil {
-			logger.Warn("time_zone parameter is not supported, overriding to UTC",
-				"requested_timezone", existingTz,
-				"reason", "UTC is required for ADBC MySQL driver")
-		}
+	connector, err := mysql.NewConnector(cfg)
+	if err != nil {
+		return nil, err
 	}
+	return connector, nil
+}
 
-	if existingLoc, exists := cfg.Params["loc"]; exists && existingLoc != "UTC" {
+// applyUTCSettings parses the DSN, forces client-side time parsing to UTC, and
+// sets a UTC session timezone parameter for MySQL-compatible backends.
+func (f *MySQLDBFactory) applyUTCSettings(dsn, vendor string, logger *slog.Logger) (string, error) {
+	cfg, err := mysql.ParseDSN(dsn)
+	if err != nil {
+		return "", fmt.Errorf("failed to parse DSN for UTC settings: %v", err)
+	}
+	normalizedVendor := strings.ToLower(strings.TrimSpace(vendor))
+
+	if cfg.Loc != nil && cfg.Loc != time.UTC {
 		if logger != nil {
 			logger.Warn("loc parameter is not supported, overriding to UTC",
-				"requested_loc", existingLoc,
+				"requested_loc", cfg.Loc.String(),
 				"reason", "UTC is required for ADBC MySQL driver")
 		}
 	}
+	cfg.Loc = time.UTC
 
 	if cfg.Params == nil {
 		cfg.Params = make(map[string]string)
 	}
-	cfg.Params["time_zone"] = "'+00:00'"
-	cfg.Params["loc"] = "UTC"
+
+	switch normalizedVendor {
+	case "", OptionValueVendorMySQL, OptionValueVendorMariaDB:
+		if existingTz, exists := cfg.Params["time_zone"]; exists && existingTz != "'+00:00'" && existingTz != "'UTC'" {
+			if logger != nil {
+				logger.Warn("time_zone parameter is not supported, overriding to UTC",
+					"requested_timezone", existingTz,
+					"reason", "UTC is required for ADBC MySQL driver")
+			}
+		}
+		cfg.Params["time_zone"] = "'+00:00'"
+	}
 
 	return cfg.FormatDSN(), nil
 }
@@ -118,9 +172,9 @@ func (f *MySQLDBFactory) BuildMySQLDSN(opts map[string]string) (string, error) {
 //	mysql://user:pass@host/db?charset=utf8mb4 → user:pass@tcp(host:3306)/db?charset=utf8mb4
 //	mysql://user@(/path/to/socket.sock)/db → user@unix(/path/to/socket.sock)/db
 func (f *MySQLDBFactory) parseToMySQLDSN(mysqlURI, username, password string) (string, error) {
-	u, err := url.Parse(mysqlURI)
+	u, err := driverbase.SafeParseURL(mysqlURI)
 	if err != nil {
-		return "", fmt.Errorf("invalid MySQL URI format: %v", err)
+		return "", fmt.Errorf("invalid MySQL URI format: %w", err)
 	}
 
 	cfg := mysql.NewConfig()
@@ -158,7 +212,7 @@ func (f *MySQLDBFactory) parseToMySQLDSN(mysqlURI, username, password string) (s
 	case "":
 		// Case 2: Empty host is invalid - hostname must be explicit
 		// Use parentheses syntax for sockets: mysql://user@(/path/to/socket)/db
-		return "", fmt.Errorf("missing hostname in URI: %s. Use explicit hostname or socket syntax: mysql://user@(socketpath)/db", mysqlURI)
+		return "", fmt.Errorf("missing hostname in URI. Use explicit hostname or socket syntax: mysql://user@(socketpath)/db")
 
 	default:
 		// Case 3: Regular TCP connection with a hostname
