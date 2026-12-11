@@ -58,6 +58,8 @@ supported_expressions:
 - "LITERAL"
 - "SELECTION"
 - "SCALAR_FUNCTION"
+- "SINGULAR_OR_LIST"
+- "MULTI_OR_LIST"
 supported_scalar_functions:
 - source: "comparison"
   name: "equal"
