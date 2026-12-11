@@ -306,6 +306,10 @@ func (c *mysqlConnectionImpl) ExecuteBulkIngest(ctx context.Context, stmt sqlwra
 		return -1, c.ErrorHelper.WrapIO(err, "failed to create table")
 	}
 
+	if c.vendor == OptionValueVendorMySQL && c.isLoadDataEnabled(ctx, conn) {
+		return c.executeLoadDataIngest(ctx, conn, quotedTableName, options, stream, stmt.MakeTypeConverter("MySQL"))
+	}
+
 	// Set MySQL-specific default batch size if user hasn't overridden,
 	// capping to stay within MySQL's 65,535 placeholder limit.
 	maxBatchSize := MySQLMaxPlaceholders / numCols
@@ -313,10 +317,6 @@ func (c *mysqlConnectionImpl) ExecuteBulkIngest(ctx context.Context, stmt sqlwra
 		options.IngestBatchSize = min(MySQLDefaultIngestBatchSize, maxBatchSize)
 	} else if options.IngestBatchSize > maxBatchSize {
 		options.IngestBatchSize = maxBatchSize
-	}
-
-	if c.vendor == OptionValueVendorMySQL && c.isLoadDataEnabled(ctx, conn) {
-		return c.executeLoadDataIngest(ctx, conn, quotedTableName, options, stream, stmt.MakeTypeConverter("MySQL"))
 	}
 
 	return sqlwrapper.ExecuteBatchedBulkIngest(
@@ -335,7 +335,11 @@ func (c *mysqlConnectionImpl) isLoadDataEnabled(ctx context.Context, conn *sqlwr
 
 // executeLoadDataIngest streams rows to the server without creating a local file.
 func (c *mysqlConnectionImpl) executeLoadDataIngest(ctx context.Context, conn *sqlwrapper.LoggingConn, quotedTableName string, options *driverbase.BulkIngestOptions, stream array.RecordReader, typeConverter sqlwrapper.TypeConverter) (int64, error) {
-	it, err := sqlwrapper.NewRowBufferIterator(stream, options.IngestBatchSize, typeConverter)
+	batchSize := options.IngestBatchSize
+	if batchSize == 0 {
+		batchSize = 10000
+	}
+	it, err := sqlwrapper.NewRowBufferIterator(stream, batchSize, typeConverter)
 	if err != nil {
 		return -1, c.ErrorHelper.WrapIO(err, "failed to create row buffer iterator")
 	}
