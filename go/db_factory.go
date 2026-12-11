@@ -17,6 +17,7 @@ package mysql
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -37,7 +38,15 @@ func NewMySQLDBFactory() *MySQLDBFactory {
 	return &MySQLDBFactory{}
 }
 
-// CreateDB creates a *sql.DB using sql.Open with a MySQL-specific DSN.
+// databaseConnector exposes the configured connector through sql.DB.Driver().
+type databaseConnector struct{ driver.Connector }
+
+func (c databaseConnector) Driver() driver.Driver { return c }
+func (c databaseConnector) Open(dsn string) (driver.Conn, error) {
+	return c.Connector.Driver().Open(dsn)
+}
+
+// CreateDB creates a pool using the configured MySQL connector.
 func (f *MySQLDBFactory) CreateDB(ctx context.Context, driverName string, opts map[string]string, logger *slog.Logger) (*sql.DB, error) {
 	dsn, err := f.BuildMySQLDSN(opts)
 	if err != nil {
@@ -51,23 +60,24 @@ func (f *MySQLDBFactory) CreateDB(ctx context.Context, driverName string, opts m
 		return nil, err
 	}
 
-	var db *sql.DB
+	var connector driver.Connector
 	// An empty token is an error, so it can't fall back to password authentication
 	if token, ok := opts[OptionKeyOIDCToken]; ok {
-		db, err = openWithOIDCToken(dsn, token)
+		connector, err = connectorWithOIDCToken(dsn, token)
 	} else {
-		db, err = sql.Open(driverName, dsn)
+		connector, err = (mysql.MySQLDriver{}).OpenConnector(dsn)
 	}
 	if err != nil {
 		return nil, err
 	}
+	db := sql.OpenDB(databaseConnector{connector})
 	db.SetMaxIdleConns(0)
 	return db, nil
 }
 
-// openWithOIDCToken opens a database that authenticates with an OpenID Connect
+// connectorWithOIDCToken builds a connector that authenticates with an OpenID Connect
 // token. A DSN can't hold the token, so it's set on the parsed config.
-func openWithOIDCToken(dsn, token string) (*sql.DB, error) {
+func connectorWithOIDCToken(dsn, token string) (driver.Connector, error) {
 	cfg, err := mysql.ParseDSN(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse DSN for OpenID Connect authentication: %w", err)
@@ -88,7 +98,7 @@ func openWithOIDCToken(dsn, token string) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	return sql.OpenDB(connector), nil
+	return connector, nil
 }
 
 // applyUTCSettings parses the DSN, forces client-side time parsing to UTC, and
