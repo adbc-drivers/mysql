@@ -19,14 +19,19 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
+	"sync/atomic"
 
 	"github.com/adbc-drivers/driverbase-go/driverbase"
 	sqlwrapper "github.com/adbc-drivers/driverbase-go/sqlwrapper"
 	"github.com/apache/arrow-adbc/go/adbc"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	gomysql "github.com/go-sql-driver/mysql"
 )
+
+var loadReaderCounter atomic.Uint64
 
 const (
 	// Default num of rows per batch for batched INSERT
@@ -266,7 +271,7 @@ func (c *mysqlConnectionImpl) GetPlaceholder(field *arrow.Field, index int) stri
 // Ensure mysqlConnectionImpl implements BulkIngester
 var _ sqlwrapper.BulkIngester = (*mysqlConnectionImpl)(nil)
 
-// ExecuteBulkIngest performs MySQL bulk ingest using batched INSERT statements.
+// ExecuteBulkIngest performs MySQL bulk ingest using LOAD DATA LOCAL INFILE with a fallback to batched INSERTs.
 func (c *mysqlConnectionImpl) ExecuteBulkIngest(ctx context.Context, stmt sqlwrapper.StatementImpl, conn *sqlwrapper.LoggingConn, options *driverbase.BulkIngestOptions, stream array.RecordReader) (rowCount int64, err error) {
 	schema := stream.Schema()
 
@@ -301,6 +306,10 @@ func (c *mysqlConnectionImpl) ExecuteBulkIngest(ctx context.Context, stmt sqlwra
 		return -1, c.ErrorHelper.WrapIO(err, "failed to create table")
 	}
 
+	if c.vendor == OptionValueVendorMySQL && c.isLoadDataEnabled(ctx, conn) {
+		return c.executeLoadDataIngest(ctx, conn, quotedTableName, options, stream, stmt.MakeTypeConverter("MySQL"))
+	}
+
 	// Set MySQL-specific default batch size if user hasn't overridden,
 	// capping to stay within MySQL's 65,535 placeholder limit.
 	maxBatchSize := MySQLMaxPlaceholders / numCols
@@ -314,6 +323,107 @@ func (c *mysqlConnectionImpl) ExecuteBulkIngest(ctx context.Context, stmt sqlwra
 		ctx, stmt, conn, options, stream,
 		stmt.MakeTypeConverter("MySQL"), c, &c.Base().ErrorHelper,
 	)
+}
+
+// isLoadDataEnabled checks server support and the SQL literal escaping mode.
+func (c *mysqlConnectionImpl) isLoadDataEnabled(ctx context.Context, conn *sqlwrapper.LoggingConn) bool {
+	var localInfile int
+	var sqlMode string
+	err := conn.QueryRowContext(ctx, "SELECT @@local_infile, @@SESSION.sql_mode").Scan(&localInfile, &sqlMode)
+	return err == nil && localInfile == 1 && !strings.Contains(sqlMode, "NO_BACKSLASH_ESCAPES")
+}
+
+// executeLoadDataIngest streams rows to the server without creating a local file.
+func (c *mysqlConnectionImpl) executeLoadDataIngest(ctx context.Context, conn *sqlwrapper.LoggingConn, quotedTableName string, options *driverbase.BulkIngestOptions, stream array.RecordReader, typeConverter sqlwrapper.TypeConverter) (int64, error) {
+	batchSize := options.IngestBatchSize
+	if batchSize == 0 {
+		batchSize = 10000
+	}
+	it, err := sqlwrapper.NewRowBufferIterator(stream, batchSize, typeConverter)
+	if err != nil {
+		return -1, c.ErrorHelper.WrapIO(err, "failed to create row buffer iterator")
+	}
+
+	writerCtx, cancel := context.WithCancel(ctx)
+	r, w := io.Pipe()
+	readerName := fmt.Sprintf("adbc_ingest_%d", loadReaderCounter.Add(1))
+	gomysql.RegisterReaderHandler(readerName, func() io.Reader { return r })
+	defer gomysql.DeregisterReaderHandler(readerName)
+
+	done := make(chan struct{})
+	var writerErr error
+	go func() {
+		writerErr = writeLoadData(writerCtx, w, it, len(stream.Schema().Fields()))
+		// Signal EOF to the server even on a source error. Returning that error
+		// from Read would make go-sql-driver discard the SQL connection.
+		_ = w.Close()
+		close(done)
+	}()
+	// Stop and join the producer before the caller may release or rebind stream.
+	defer func() {
+		cancel()
+		_ = r.Close()
+		<-done
+	}()
+
+	var colNames, assignments []string
+	for i, field := range stream.Schema().Fields() {
+		name := quoteIdentifier(field.Name)
+		switch field.Type.ID() {
+		case arrow.BINARY, arrow.LARGE_BINARY, arrow.BINARY_VIEW, arrow.FIXED_SIZE_BINARY:
+			// Transport binary values as ASCII hex so the file can remain UTF-8.
+			variable := fmt.Sprintf("@adbc_binary_%d", i)
+			colNames = append(colNames, variable)
+			assignments = append(assignments, name+" = UNHEX("+variable+")")
+		default:
+			colNames = append(colNames, name)
+		}
+	}
+
+	query := fmt.Sprintf(
+		"LOAD DATA LOCAL INFILE 'Reader::%s' INTO TABLE %s CHARACTER SET utf8mb4 FIELDS TERMINATED BY '\\t' ESCAPED BY '\\\\' LINES TERMINATED BY '\\n' (%s)",
+		readerName, quotedTableName, strings.Join(colNames, ", "),
+	)
+	if len(assignments) > 0 {
+		query += " SET " + strings.Join(assignments, ", ")
+	}
+	res, err := conn.ExecContext(ctx, query)
+	cancel()
+	_ = r.Close()
+	<-done
+	if err != nil {
+		var mysqlErr *gomysql.MySQLError
+		if errors.As(err, &mysqlErr) && mysqlErr.Number == 1054 &&
+			(options.Mode == adbc.OptionValueIngestModeAppend || options.Mode == adbc.OptionValueIngestModeCreateAppend) {
+			return -1, c.ErrorHelper.AlreadyExists("incompatible bulk ingest schema: %s", err)
+		}
+		return -1, c.ErrorHelper.WrapIO(err, "failed to execute LOAD DATA statement")
+	}
+
+	if writerErr != nil {
+		return -1, c.ErrorHelper.WrapIO(writerErr, "failed to encode LOAD DATA input; some rows may have been ingested")
+	}
+
+	// LOCAL downgrades constraint and conversion errors to warnings, even in
+	// strict mode. Do not report success after dropping rows or changing values.
+	var level, message string
+	var code int
+	err = conn.QueryRowContext(ctx, "SHOW WARNINGS LIMIT 1").Scan(&level, &code, &message)
+	if err == nil {
+		return -1, c.ErrorHelper.WrapInvalidData(
+			&gomysql.MySQLError{Number: uint16(code), Message: message},
+			"LOAD DATA reported %s; some rows may have been ingested", level,
+		)
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return -1, c.ErrorHelper.WrapIO(err, "failed to check LOAD DATA warnings")
+	}
+
+	rowCount, err := res.RowsAffected()
+	if err != nil {
+		return -1, c.ErrorHelper.WrapIO(err, "failed to get rows affected")
+	}
+	return rowCount, nil
 }
 
 // createTableIfNeeded creates the table based on the ingest mode

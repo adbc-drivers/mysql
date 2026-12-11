@@ -42,6 +42,12 @@ See examples for:
 - [R](https://github.com/columnar-tech/adbc-quickstarts/tree/main/r/mysql)
 - [Rust](https://github.com/columnar-tech/adbc-quickstarts/tree/main/rust/mysql)
 
+Bulk ingestion uses `LOAD DATA LOCAL INFILE` when the MySQL server enables
+`local_infile`. Otherwise, it uses batched `INSERT` statements. Sessions with
+`NO_BACKSLASH_ESCAPES` and other database vendors also use batched `INSERT`.
+Ingestion reports server warnings as errors; an unsuccessful load may have
+inserted some rows.
+
 ## Building
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).

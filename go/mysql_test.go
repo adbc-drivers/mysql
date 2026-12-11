@@ -23,6 +23,7 @@ import (
 	"math"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -776,6 +777,130 @@ func (s *MySQLTestSuite) TestCancelStreamingQuery() {
 	var status adbc.Error
 	s.Require().ErrorAs(rdr.Err(), &status)
 	s.Equal(adbc.StatusCancelled, status.Code)
+}
+
+func (s *MySQLTestSuite) TestBulkIngestLoadData() {
+	s.Require().NoError(s.stmt.SetSqlQuery(s.ctx, "SELECT @@local_infile"))
+	rdr, _, err := s.stmt.ExecuteQuery(s.ctx)
+	s.Require().NoError(err)
+	s.Require().True(rdr.Next())
+	enabled := rdr.RecordBatch().Column(0).ValueStr(0)
+	rdr.Release()
+	s.Require().Equal("1", enabled, "enable local_infile on the MySQL test server")
+
+	loadCount := func() uint64 {
+		s.Require().NoError(s.stmt.SetSqlQuery(s.ctx, "SHOW SESSION STATUS LIKE 'Com_load'"))
+		rdr, _, err := s.stmt.ExecuteQuery(s.ctx)
+		s.Require().NoError(err)
+		defer rdr.Release()
+		s.Require().True(rdr.Next())
+		n, err := strconv.ParseUint(rdr.RecordBatch().Column(1).ValueStr(0), 10, 64)
+		s.Require().NoError(err)
+		return n
+	}
+
+	jsonType, err := extensions.NewJSONType(arrow.BinaryTypes.String)
+	s.Require().NoError(err)
+	text := []string{"Монгол 😀\tline\nback\\slash\r\b\x00\x1a", "", array.NullValueStr, `\N`}
+	binary := []string{"AP8JXA==", "", array.NullValueStr, "XE4="}
+	columns := []struct {
+		name       string
+		dtype      arrow.DataType
+		values     []string
+		wantType   arrow.DataType
+		wantValues []string
+	}{
+		{name: "row_id", dtype: arrow.PrimitiveTypes.Int32, values: []string{"0", "1", "2", "3"}},
+		{name: "bool", dtype: arrow.FixedWidthTypes.Boolean, values: []string{"true", "false", array.NullValueStr, "true"}, wantType: arrow.PrimitiveTypes.Int8, wantValues: []string{"1", "0", array.NullValueStr, "1"}},
+		{name: "i8", dtype: arrow.PrimitiveTypes.Int8, values: []string{"-128", "127", array.NullValueStr, "0"}},
+		{name: "i16", dtype: arrow.PrimitiveTypes.Int16, values: []string{"-32768", "32767", array.NullValueStr, "0"}},
+		{name: "i32", dtype: arrow.PrimitiveTypes.Int32, values: []string{"-2147483648", "2147483647", array.NullValueStr, "0"}},
+		{name: "i64", dtype: arrow.PrimitiveTypes.Int64, values: []string{"-9223372036854775808", "9223372036854775807", array.NullValueStr, "0"}},
+		{name: "u8", dtype: arrow.PrimitiveTypes.Uint8, values: []string{"255", "0", array.NullValueStr, "1"}},
+		{name: "u16", dtype: arrow.PrimitiveTypes.Uint16, values: []string{"65535", "0", array.NullValueStr, "1"}},
+		{name: "u32", dtype: arrow.PrimitiveTypes.Uint32, values: []string{"4294967295", "0", array.NullValueStr, "1"}},
+		{name: "u64", dtype: arrow.PrimitiveTypes.Uint64, values: []string{"18446744073709551615", "0", array.NullValueStr, "1"}},
+		{name: "f32", dtype: arrow.PrimitiveTypes.Float32, values: []string{"1.25", "-2.5", array.NullValueStr, "0"}},
+		{name: "f64", dtype: arrow.PrimitiveTypes.Float64, values: []string{"1.23", "-4.56", array.NullValueStr, "0"}},
+		{name: "text'`", dtype: arrow.BinaryTypes.String, values: text},
+		{name: "large_text", dtype: arrow.BinaryTypes.LargeString, values: text, wantType: arrow.BinaryTypes.String},
+		{name: "text_view", dtype: arrow.BinaryTypes.StringView, values: text, wantType: arrow.BinaryTypes.String},
+		{name: "raw", dtype: arrow.BinaryTypes.Binary, values: binary},
+		{name: "large_raw", dtype: arrow.BinaryTypes.LargeBinary, values: binary, wantType: arrow.BinaryTypes.Binary},
+		{name: "raw_view", dtype: arrow.BinaryTypes.BinaryView, values: binary, wantType: arrow.BinaryTypes.Binary},
+		{name: "fixed_raw", dtype: &arrow.FixedSizeBinaryType{ByteWidth: 4}, values: []string{"AP8JXA==", "QUJDRA==", array.NullValueStr, "AP8JXA=="}, wantType: arrow.BinaryTypes.Binary},
+		{name: "day", dtype: arrow.FixedWidthTypes.Date32, values: []string{"2026-03-13", "1970-01-01", array.NullValueStr, "1960-01-01"}},
+		{name: "ts_s", dtype: &arrow.TimestampType{Unit: arrow.Second}, values: []string{"2026-03-13T12:34:56", "1970-01-01T00:00:00", array.NullValueStr, "1960-01-01T00:00:00"}},
+		{name: "ts_ms", dtype: &arrow.TimestampType{Unit: arrow.Millisecond}, values: []string{"2026-03-13T12:34:56.123", "1970-01-01T00:00:00", array.NullValueStr, "1960-01-01T00:00:00"}},
+		{name: "ts_us", dtype: &arrow.TimestampType{Unit: arrow.Microsecond}, values: []string{"2026-03-13T12:34:56.123456", "1970-01-01T00:00:00", array.NullValueStr, "1960-01-01T00:00:00"}},
+		{name: "ts_ns", dtype: &arrow.TimestampType{Unit: arrow.Nanosecond}, values: []string{"2026-03-13T12:34:56.123456789", "1970-01-01T00:00:00", array.NullValueStr, "1960-01-01T00:00:00"}, wantType: &arrow.TimestampType{Unit: arrow.Microsecond}, wantValues: []string{"2026-03-13T12:34:56.123456", "1970-01-01T00:00:00", array.NullValueStr, "1960-01-01T00:00:00"}},
+		{name: "ts_tz", dtype: &arrow.TimestampType{Unit: arrow.Microsecond, TimeZone: "America/New_York"}, values: []string{"2026-03-13T12:34:56.123456Z", "2020-01-01T00:00:00Z", array.NullValueStr, "2026-03-13T12:34:56.123456Z"}, wantType: &arrow.TimestampType{Unit: arrow.Microsecond, TimeZone: "UTC"}},
+		{name: "time_s", dtype: arrow.FixedWidthTypes.Time32s, values: []string{"12:34:56", "00:00:00", array.NullValueStr, "23:59:59"}},
+		{name: "time_ms", dtype: arrow.FixedWidthTypes.Time32ms, values: []string{"12:34:56.123", "00:00:00", array.NullValueStr, "23:59:59.999"}},
+		{name: "time_us", dtype: arrow.FixedWidthTypes.Time64us, values: []string{"12:34:56.123456", "00:00:00", array.NullValueStr, "23:59:59.999999"}},
+		{name: "time_ns", dtype: arrow.FixedWidthTypes.Time64ns, values: []string{"12:34:56.123456789", "00:00:00", array.NullValueStr, "23:59:59.123456789"}, wantType: arrow.FixedWidthTypes.Time64us, wantValues: []string{"12:34:56.123456", "00:00:00", array.NullValueStr, "23:59:59.123456"}},
+		{name: "decimal128", dtype: &arrow.Decimal128Type{Precision: 20, Scale: 4}, values: []string{"1234567890123456.7890", "-1.2345", array.NullValueStr, "0"}},
+		{name: "decimal256", dtype: &arrow.Decimal256Type{Precision: 40, Scale: 8}, values: []string{"12345678901234567890123456789012.34567890", "-1.23456789", array.NullValueStr, "0"}},
+		{name: "json", dtype: jsonType, values: []string{`{"key":"tab\tvalue"}`, `{}`, array.NullValueStr, `null`}, wantType: arrow.BinaryTypes.String},
+	}
+	fields := make([]arrow.Field, len(columns))
+	wantFields := make([]arrow.Field, len(columns))
+	for i, col := range columns {
+		fields[i] = arrow.Field{Name: col.name, Type: col.dtype, Nullable: true}
+		wantFields[i] = fields[i]
+		if col.wantType != nil {
+			wantFields[i].Type = col.wantType
+		}
+	}
+	builder := array.NewRecordBuilder(s.mem, arrow.NewSchema(fields, nil))
+	defer builder.Release()
+	wantBuilder := array.NewRecordBuilder(s.mem, arrow.NewSchema(wantFields, nil))
+	defer wantBuilder.Release()
+	for i, col := range columns {
+		for _, value := range col.values {
+			s.Require().NoError(builder.Field(i).AppendValueFromString(value), col.name)
+		}
+		wantValues := col.values
+		if col.wantValues != nil {
+			wantValues = col.wantValues
+		}
+		for _, value := range wantValues {
+			s.Require().NoError(wantBuilder.Field(i).AppendValueFromString(value), col.name)
+		}
+	}
+	batch := builder.NewRecordBatch()
+	defer batch.Release()
+	expected := wantBuilder.NewRecordBatch()
+	defer expected.Release()
+
+	stmt, err := s.cnxn.NewStatement(s.ctx)
+	s.Require().NoError(err)
+	defer func() { s.NoError(stmt.Close(s.ctx)) }()
+	const tableName = "bulk'`load_data"
+	const quotedTable = "`bulk'``load_data`"
+	defer func() {
+		s.NoError(stmt.SetSqlQuery(s.ctx, "DROP TEMPORARY TABLE IF EXISTS "+quotedTable))
+		_, err := stmt.ExecuteUpdate(s.ctx)
+		s.NoError(err)
+	}()
+	s.Require().NoError(stmt.SetOption(s.ctx, adbc.OptionKeyIngestTargetTable, tableName))
+	s.Require().NoError(stmt.SetOption(s.ctx, adbc.OptionValueIngestTemporary, adbc.OptionValueEnabled))
+	s.Require().NoError(stmt.Bind(s.ctx, batch))
+	before := loadCount()
+	affected, err := stmt.ExecuteUpdate(s.ctx)
+	s.Require().NoError(err)
+	s.Equal(batch.NumRows(), affected)
+	s.Equal(before+1, loadCount(), "ingestion must execute LOAD DATA rather than fall back to INSERT")
+
+	s.Require().NoError(stmt.SetSqlQuery(s.ctx, "SELECT * FROM "+quotedTable+" ORDER BY row_id"))
+	rdr, _, err = stmt.ExecuteQuery(s.ctx)
+	s.Require().NoError(err)
+	defer rdr.Release()
+	s.Require().True(rdr.Next())
+	result := rdr.RecordBatch()
+	s.Truef(array.RecordEqual(expected, result), "expected: %s\ngot: %s", expected, result)
+	s.False(rdr.Next())
+	s.NoError(rdr.Err())
 }
 
 func (s *MySQLTestSuite) TestBulkIngestManyColumns() {
