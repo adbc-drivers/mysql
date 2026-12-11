@@ -23,6 +23,7 @@ import (
 	"math"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -776,6 +777,170 @@ func (s *MySQLTestSuite) TestCancelStreamingQuery() {
 	var status adbc.Error
 	s.Require().ErrorAs(rdr.Err(), &status)
 	s.Equal(adbc.StatusCancelled, status.Code)
+}
+
+func (s *MySQLTestSuite) TestBulkIngestLoadData() {
+	s.Require().NoError(s.stmt.SetSqlQuery(s.ctx, "SELECT @@local_infile"))
+	rdr, _, err := s.stmt.ExecuteQuery(s.ctx)
+	s.Require().NoError(err)
+	s.Require().True(rdr.Next())
+	enabled := rdr.RecordBatch().Column(0).ValueStr(0)
+	rdr.Release()
+	s.Require().Equal("1", enabled, "enable local_infile on the MySQL test server")
+
+	loadCount := func() uint64 {
+		s.Require().NoError(s.stmt.SetSqlQuery(s.ctx, "SHOW SESSION STATUS LIKE 'Com_load'"))
+		rdr, _, err := s.stmt.ExecuteQuery(s.ctx)
+		s.Require().NoError(err)
+		defer rdr.Release()
+		s.Require().True(rdr.Next())
+		n, err := strconv.ParseUint(rdr.RecordBatch().Column(1).ValueStr(0), 10, 64)
+		s.Require().NoError(err)
+		return n
+	}
+
+	jsonType, err := extensions.NewJSONType(arrow.BinaryTypes.String)
+	s.Require().NoError(err)
+	text := []string{"Монгол 😀\tline\nback\\slash\r\b\x00\x1a", "", array.NullValueStr, `\N`}
+	binary := []string{"AP8JXA==", "", array.NullValueStr, "XE4="}
+	columns := []struct {
+		name   string
+		dtype  arrow.DataType
+		values []string
+	}{
+		{"row_id", arrow.PrimitiveTypes.Int32, []string{"0", "1", "2", "3"}},
+		{"bool", arrow.FixedWidthTypes.Boolean, []string{"true", "false", array.NullValueStr, "true"}},
+		{"i8", arrow.PrimitiveTypes.Int8, []string{"-128", "127", array.NullValueStr, "0"}},
+		{"i16", arrow.PrimitiveTypes.Int16, []string{"-32768", "32767", array.NullValueStr, "0"}},
+		{"i32", arrow.PrimitiveTypes.Int32, []string{"-2147483648", "2147483647", array.NullValueStr, "0"}},
+		{"i64", arrow.PrimitiveTypes.Int64, []string{"-9223372036854775808", "9223372036854775807", array.NullValueStr, "0"}},
+		{"u8", arrow.PrimitiveTypes.Uint8, []string{"255", "0", array.NullValueStr, "1"}},
+		{"u16", arrow.PrimitiveTypes.Uint16, []string{"65535", "0", array.NullValueStr, "1"}},
+		{"u32", arrow.PrimitiveTypes.Uint32, []string{"4294967295", "0", array.NullValueStr, "1"}},
+		{"u64", arrow.PrimitiveTypes.Uint64, []string{"18446744073709551615", "0", array.NullValueStr, "1"}},
+		{"f32", arrow.PrimitiveTypes.Float32, []string{"1.25", "-2.5", array.NullValueStr, "0"}},
+		{"f64", arrow.PrimitiveTypes.Float64, []string{"1.23", "-4.56", array.NullValueStr, "0"}},
+		{"text'`", arrow.BinaryTypes.String, text},
+		{"large_text", arrow.BinaryTypes.LargeString, text},
+		{"text_view", arrow.BinaryTypes.StringView, text},
+		{"raw", arrow.BinaryTypes.Binary, binary},
+		{"large_raw", arrow.BinaryTypes.LargeBinary, binary},
+		{"raw_view", arrow.BinaryTypes.BinaryView, binary},
+		{"fixed_raw", &arrow.FixedSizeBinaryType{ByteWidth: 4}, []string{"AP8JXA==", "QUJDRA==", array.NullValueStr, "AP8JXA=="}},
+		{"day", arrow.FixedWidthTypes.Date32, []string{"2026-03-13", "1970-01-01", array.NullValueStr, "1960-01-01"}},
+		{"ts_s", &arrow.TimestampType{Unit: arrow.Second}, []string{"2026-03-13T12:34:56", "1970-01-01T00:00:00", array.NullValueStr, "1960-01-01T00:00:00"}},
+		{"ts_ms", &arrow.TimestampType{Unit: arrow.Millisecond}, []string{"2026-03-13T12:34:56.123", "1970-01-01T00:00:00", array.NullValueStr, "1960-01-01T00:00:00"}},
+		{"ts_us", &arrow.TimestampType{Unit: arrow.Microsecond}, []string{"2026-03-13T12:34:56.123456", "1970-01-01T00:00:00", array.NullValueStr, "1960-01-01T00:00:00"}},
+		{"ts_ns", &arrow.TimestampType{Unit: arrow.Nanosecond}, []string{"2026-03-13T12:34:56.123456789", "1970-01-01T00:00:00", array.NullValueStr, "1960-01-01T00:00:00"}},
+		{"ts_tz", &arrow.TimestampType{Unit: arrow.Microsecond, TimeZone: "America/New_York"}, []string{"2026-03-13T12:34:56.123456Z", "2020-01-01T00:00:00Z", array.NullValueStr, "2026-03-13T12:34:56.123456Z"}},
+		{"time_s", arrow.FixedWidthTypes.Time32s, []string{"12:34:56", "00:00:00", array.NullValueStr, "23:59:59"}},
+		{"time_ms", arrow.FixedWidthTypes.Time32ms, []string{"12:34:56.123", "00:00:00", array.NullValueStr, "23:59:59.999"}},
+		{"time_us", arrow.FixedWidthTypes.Time64us, []string{"12:34:56.123456", "00:00:00", array.NullValueStr, "23:59:59.999999"}},
+		{"time_ns", arrow.FixedWidthTypes.Time64ns, []string{"12:34:56.123456789", "00:00:00", array.NullValueStr, "23:59:59.123456789"}},
+		{"decimal128", &arrow.Decimal128Type{Precision: 20, Scale: 4}, []string{"1234567890123456.7890", "-1.2345", array.NullValueStr, "0"}},
+		{"decimal256", &arrow.Decimal256Type{Precision: 40, Scale: 8}, []string{"12345678901234567890123456789012.34567890", "-1.23456789", array.NullValueStr, "0"}},
+		{"json", jsonType, []string{`{"key":"tab\tvalue"}`, `{}`, array.NullValueStr, `null`}},
+	}
+	fields := make([]arrow.Field, len(columns))
+	for i, col := range columns {
+		fields[i] = arrow.Field{Name: col.name, Type: col.dtype, Nullable: true}
+	}
+	builder := array.NewRecordBuilder(s.mem, arrow.NewSchema(fields, nil))
+	defer builder.Release()
+	for i, col := range columns {
+		for _, value := range col.values {
+			s.Require().NoError(builder.Field(i).AppendValueFromString(value), col.name)
+		}
+	}
+	batch := builder.NewRecordBatch()
+	defer batch.Release()
+
+	stmt, err := s.cnxn.NewStatement(s.ctx)
+	s.Require().NoError(err)
+	defer func() { s.NoError(stmt.Close(s.ctx)) }()
+	const tableName = "bulk'`load_data"
+	const quotedTable = "`bulk'``load_data`"
+	defer func() {
+		s.NoError(stmt.SetSqlQuery(s.ctx, "DROP TEMPORARY TABLE IF EXISTS "+quotedTable))
+		_, err := stmt.ExecuteUpdate(s.ctx)
+		s.NoError(err)
+	}()
+	s.Require().NoError(stmt.SetOption(s.ctx, adbc.OptionKeyIngestTargetTable, tableName))
+	s.Require().NoError(stmt.SetOption(s.ctx, adbc.OptionValueIngestTemporary, adbc.OptionValueEnabled))
+	s.Require().NoError(stmt.Bind(s.ctx, batch))
+	before := loadCount()
+	affected, err := stmt.ExecuteUpdate(s.ctx)
+	s.Require().NoError(err)
+	s.Equal(batch.NumRows(), affected)
+	s.Equal(before+1, loadCount(), "ingestion must execute LOAD DATA rather than fall back to INSERT")
+
+	s.Require().NoError(stmt.SetSqlQuery(s.ctx, "SELECT * FROM "+quotedTable+" ORDER BY row_id"))
+	rdr, _, err = stmt.ExecuteQuery(s.ctx)
+	s.Require().NoError(err)
+	defer rdr.Release()
+	s.Require().True(rdr.Next())
+	result := rdr.RecordBatch()
+	s.Require().Equal(batch.NumRows(), result.NumRows())
+	s.Require().Equal(batch.NumCols(), result.NumCols())
+	for col, field := range fields {
+		// Normalize the representations MySQL returns: booleans as TINYINT,
+		// string/binary variants as ordinary arrays, and timestamps in UTC with
+		// at most microsecond precision.
+		dtype := field.Type
+		switch dt := dtype.(type) {
+		case *arrow.BooleanType:
+			dtype = arrow.PrimitiveTypes.Int8
+		case *arrow.LargeStringType, *arrow.StringViewType, *extensions.JSONType:
+			dtype = arrow.BinaryTypes.String
+		case *arrow.LargeBinaryType, *arrow.BinaryViewType, *arrow.FixedSizeBinaryType:
+			dtype = arrow.BinaryTypes.Binary
+		case *arrow.TimestampType:
+			ts := &arrow.TimestampType{Unit: dt.Unit, TimeZone: dt.TimeZone}
+			if ts.Unit == arrow.Nanosecond {
+				ts.Unit = arrow.Microsecond
+			}
+			if ts.TimeZone != "" {
+				ts.TimeZone = "UTC"
+			}
+			dtype = ts
+		case *arrow.Time64Type:
+			dtype = arrow.FixedWidthTypes.Time64us
+		}
+		expectedBuilder := array.NewBuilder(s.mem, dtype)
+		defer expectedBuilder.Release()
+		input := batch.Column(col)
+		for row := range int(batch.NumRows()) {
+			if input.IsNull(row) {
+				expectedBuilder.AppendNull()
+				continue
+			}
+			switch input := input.(type) {
+			case *array.Boolean:
+				value := int8(0)
+				if input.Value(row) {
+					value = 1
+				}
+				expectedBuilder.(*array.Int8Builder).Append(value)
+			case *array.Timestamp:
+				value, err := arrow.TimestampFromTime(input.Value(row).ToTime(field.Type.(*arrow.TimestampType).Unit), dtype.(*arrow.TimestampType).Unit)
+				s.Require().NoError(err)
+				expectedBuilder.(*array.TimestampBuilder).Append(value)
+			case *array.Time64:
+				value := input.Value(row)
+				if field.Type.(*arrow.Time64Type).Unit == arrow.Nanosecond {
+					value /= 1000
+				}
+				expectedBuilder.(*array.Time64Builder).Append(value)
+			default:
+				s.Require().NoError(expectedBuilder.AppendValueFromString(input.ValueStr(row)), field.Name)
+			}
+		}
+		expected := expectedBuilder.NewArray()
+		defer expected.Release()
+		s.Truef(array.Equal(expected, result.Column(col)), "%s: expected %s, got %s", field.Name, expected, result.Column(col))
+	}
+	s.False(rdr.Next())
+	s.NoError(rdr.Err())
 }
 
 func (s *MySQLTestSuite) TestBulkIngestManyColumns() {
