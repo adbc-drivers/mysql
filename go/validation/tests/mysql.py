@@ -100,26 +100,6 @@ class MySQLQuirks(model.DriverQuirks):
         return [name]
 
 
-class MariaDBQuirks(MySQLQuirks):
-    name = "mariadb"
-    vendor_version = "12.2.2-MariaDB-ubu2404 (mariadb.org binary distribution)"
-    short_version = "12.2"
-
-    setup = model.DriverSetup(
-        database={
-            "uri": model.FromEnv("MARIADB_DSN"),
-        },
-        connection={},
-        statement={},
-    )
-
-    @property
-    def queries_paths(self) -> tuple[Path]:
-        return super().queries_paths + (
-            Path(__file__).parent.parent / "queries/mariadb",
-        )
-
-
 class DatabendQuirks(MySQLQuirks):
     name = "databend"
     vendor_name = "Databend"
@@ -161,8 +141,6 @@ class DatabendQuirks(MySQLQuirks):
 def get_quirks(test_config: str) -> model.DriverQuirks:
     if test_config == "mysql":
         return MySQLQuirks()
-    elif test_config == "mariadb":
-        return MariaDBQuirks()
     elif test_config == "databend":
         return DatabendQuirks()
     else:

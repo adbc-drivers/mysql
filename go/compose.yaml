@@ -45,24 +45,6 @@ services:
     volumes:
       - ./.otel:/otel
 
-  mariadb:
-    image: mariadb:12.2
-    environment:
-      MARIADB_ROOT_PASSWORD: "password"
-      MARIADB_DATABASE: db
-      MARIADB_USER: my
-      MARIADB_PASSWORD: password
-    healthcheck:
-      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-      start_period: 20s
-    ports:
-      - 3307:3306
-    volumes:
-      - ./ci/docker/secondary.sql:/docker-entrypoint-initdb.d/secondary.sql:ro
-
   databend:
     image: datafuselabs/databend
     environment:
