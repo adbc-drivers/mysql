@@ -33,7 +33,7 @@ gendocs = "python -m validation.tests.generate_documentation"
 python = ">=3.14.3,<3.15"
 
 [pypi-dependencies]
-adbc-drivers-dev = { git = "https://github.com/adbc-drivers/dev", rev = "f9abb1c943b030bc7c2a56ce3c6873189eaa6484" }
+adbc-drivers-dev = { git = "https://github.com/adbc-drivers/dev" }
 
 [target.linux-64.pypi-dependencies]
 adbc-drivers-validation = { git = "https://github.com/adbc-drivers/validation" }
