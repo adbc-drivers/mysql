@@ -39,6 +39,7 @@ const (
 	OptionKeyVendor               = "mysql.vendor"
 	OptionKeyOIDCToken            = "mysql.auth.oidc.token"
 	OptionKeyZeroDatetimeBehavior = "mysql.query.zero_datetime_behavior"
+	OptionKeyIngestMethod         = "mysql.ingest.method"
 
 	OptionValueVendorMySQL    = "mysql"
 	OptionValueVendorMariaDB  = "mariadb"
@@ -46,6 +47,10 @@ const (
 
 	OptionValueZeroDatetimeBehaviorError         = "error"
 	OptionValueZeroDatetimeBehaviorConvertToNull = "convert_to_null"
+
+	OptionValueIngestMethodAuto     = "auto"
+	OptionValueIngestMethodLoadData = "load_data"
+	OptionValueIngestMethodInsert   = "insert"
 )
 
 type zeroDatetimeBehavior int
@@ -503,6 +508,7 @@ func (f *mysqlConnectionFactory) CreateStatement(stmt *sqlwrapper.StatementImplB
 	return &mysqlStatement{
 		StatementImplBase:    stmt,
 		zeroDatetimeBehavior: stmt.Conn.Derived.(*mysqlConnectionImpl).zeroDatetimeBehavior,
+		ingestMethod:         OptionValueIngestMethodAuto,
 	}, nil
 }
 
@@ -557,6 +563,7 @@ type mysqlStatement struct {
 	*sqlwrapper.StatementImplBase
 
 	zeroDatetimeBehavior zeroDatetimeBehavior
+	ingestMethod         string
 }
 
 func (s *mysqlStatement) MakeTypeConverter(vendorName string) sqlwrapper.TypeConverter {
@@ -619,6 +626,8 @@ func (c *mysqlConnectionImpl) SetOption(ctx context.Context, key, value string) 
 
 func (s *mysqlStatement) GetOption(ctx context.Context, key string) (string, error) {
 	switch key {
+	case OptionKeyIngestMethod:
+		return s.ingestMethod, nil
 	case OptionKeyZeroDatetimeBehavior:
 		return s.zeroDatetimeBehavior.String(), nil
 	default:
@@ -628,6 +637,15 @@ func (s *mysqlStatement) GetOption(ctx context.Context, key string) (string, err
 
 func (s *mysqlStatement) SetOption(ctx context.Context, key, value string) error {
 	switch key {
+	case OptionKeyIngestMethod:
+		switch value {
+		case OptionValueIngestMethodAuto, OptionValueIngestMethodLoadData, OptionValueIngestMethodInsert:
+			s.ingestMethod = value
+			return nil
+		default:
+			return s.Base().ErrorHelper.InvalidArgument("invalid %s value %q, expected %q, %q, or %q", key, value,
+				OptionValueIngestMethodAuto, OptionValueIngestMethodLoadData, OptionValueIngestMethodInsert)
+		}
 	case adbc.OptionValueIngestTargetDBSchema:
 		if value != "" {
 			return s.Base().ErrorHelper.InvalidArgument("specify the target MySQL database as the catalog via %s", adbc.OptionValueIngestTargetCatalog)

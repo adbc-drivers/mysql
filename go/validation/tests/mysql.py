@@ -66,6 +66,38 @@ class MySQLQuirks(model.DriverQuirks):
     def queries_paths(self) -> tuple[Path]:
         return (Path(__file__).parent.parent / "queries/mysql",)
 
+    @functools.cached_property
+    def query_set(self) -> model.QuerySet:
+        query_set = super().query_set
+        if self.name != "mysql":
+            return query_set
+
+        queries = query_set.queries.copy()
+        for name, query in query_set.queries.items():
+            if not isinstance(query.query, model.IngestQuery):
+                continue
+            for method, label in [("load_data", "LOAD DATA"), ("insert", "INSERT")]:
+                variant_name = name if method == "load_data" else f"{name}:insert"
+                metadata = {
+                    "setup": {
+                        "statement": {
+                            "options": {
+                                "mysql.ingest.method": {
+                                    "apply": method,
+                                    "revert": "auto",
+                                },
+                            },
+                        },
+                    },
+                    "tags": {"variant": label},
+                }
+                queries[variant_name] = model.Query(
+                    name=variant_name,
+                    query=query.query,
+                    metadata_paths=[metadata, *(query.metadata_paths or [])],
+                )
+        return model.QuerySet(queries=queries)
+
     def bind_parameter(self, index: int) -> str:
         return "?"
 
