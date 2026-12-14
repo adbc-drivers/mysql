@@ -302,9 +302,9 @@ jobs:
 
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: matrix.generate_docs
         with:
-          # Only validation-report-* artifacts are used for combined docs.
-          name: ${{ matrix.generate_docs && 'validation-report' || 'validation-only-report' }}-${{ matrix.vendor_version }}
+          name: validation-report-${{ matrix.vendor_version }}
           path: "go/validation-report-${{ matrix.vendor_version }}.xml"
           retention-days: 7
 
