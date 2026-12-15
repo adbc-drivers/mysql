@@ -26,7 +26,7 @@ open-source relational database management system.
 :::{note}
 This driver has limited MariaDB compatibility through the shared MySQL protocol,
 but compatibility and MariaDB-specific fixes are not guaranteed. Use the
-[dedicated MariaDB driver](https://github.com/adbc-drivers/mariadb/blob/main/go/docs/mariadb.md).
+{doc}`dedicated MariaDB driver </drivers/mariadb/index>`.
 Testing and support will be removed in a future release.
 :::
 
