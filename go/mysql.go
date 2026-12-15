@@ -48,7 +48,6 @@ const (
 	OptionValueZeroDatetimeBehaviorError         = "error"
 	OptionValueZeroDatetimeBehaviorConvertToNull = "convert_to_null"
 
-	OptionValueIngestMethodAuto     = "auto"
 	OptionValueIngestMethodLoadData = "load_data"
 	OptionValueIngestMethodInsert   = "insert"
 )
@@ -508,7 +507,6 @@ func (f *mysqlConnectionFactory) CreateStatement(stmt *sqlwrapper.StatementImplB
 	return &mysqlStatement{
 		StatementImplBase:    stmt,
 		zeroDatetimeBehavior: stmt.Conn.Derived.(*mysqlConnectionImpl).zeroDatetimeBehavior,
-		ingestMethod:         OptionValueIngestMethodAuto,
 	}, nil
 }
 
@@ -563,7 +561,8 @@ type mysqlStatement struct {
 	*sqlwrapper.StatementImplBase
 
 	zeroDatetimeBehavior zeroDatetimeBehavior
-	ingestMethod         string
+	// An unset method prefers LOAD DATA but permits an INSERT fallback.
+	ingestMethod string
 }
 
 func (s *mysqlStatement) MakeTypeConverter(vendorName string) sqlwrapper.TypeConverter {
@@ -627,6 +626,9 @@ func (c *mysqlConnectionImpl) SetOption(ctx context.Context, key, value string) 
 func (s *mysqlStatement) GetOption(ctx context.Context, key string) (string, error) {
 	switch key {
 	case OptionKeyIngestMethod:
+		if s.ingestMethod == "" {
+			return OptionValueIngestMethodLoadData, nil
+		}
 		return s.ingestMethod, nil
 	case OptionKeyZeroDatetimeBehavior:
 		return s.zeroDatetimeBehavior.String(), nil
@@ -639,12 +641,12 @@ func (s *mysqlStatement) SetOption(ctx context.Context, key, value string) error
 	switch key {
 	case OptionKeyIngestMethod:
 		switch value {
-		case OptionValueIngestMethodAuto, OptionValueIngestMethodLoadData, OptionValueIngestMethodInsert:
+		case OptionValueIngestMethodLoadData, OptionValueIngestMethodInsert:
 			s.ingestMethod = value
 			return nil
 		default:
-			return s.Base().ErrorHelper.InvalidArgument("invalid %s value %q, expected %q, %q, or %q", key, value,
-				OptionValueIngestMethodAuto, OptionValueIngestMethodLoadData, OptionValueIngestMethodInsert)
+			return s.Base().ErrorHelper.InvalidArgument("invalid %s value %q, expected %q or %q", key, value,
+				OptionValueIngestMethodLoadData, OptionValueIngestMethodInsert)
 		}
 	case adbc.OptionValueIngestTargetDBSchema:
 		if value != "" {

@@ -296,10 +296,7 @@ func (c *mysqlConnectionImpl) ExecuteBulkIngest(ctx context.Context, stmt sqlwra
 			numCols, MySQLMaxPlaceholders)
 	}
 
-	method, err := stmt.GetOption(ctx, OptionKeyIngestMethod)
-	if err != nil {
-		return -1, err
-	}
+	method := stmt.(*mysqlStatement).ingestMethod
 	useLoadData := method != OptionValueIngestMethodInsert && c.vendor == OptionValueVendorMySQL && c.isLoadDataEnabled(ctx, conn)
 	if method == OptionValueIngestMethodLoadData && !useLoadData {
 		return -1, c.ErrorHelper.InvalidState("%s=%s requires MySQL with local_infile enabled and NO_BACKSLASH_ESCAPES disabled",

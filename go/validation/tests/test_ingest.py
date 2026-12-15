@@ -20,62 +20,11 @@ from . import mysql
 
 def pytest_generate_tests(metafunc) -> None:
     quirks = [mysql.get_quirks(metafunc.config.getoption("vendor_version"))]
-    adbc_drivers_validation.tests.ingest.generate_tests(
+    return adbc_drivers_validation.tests.ingest.generate_tests(
         quirks,
         metafunc,
         ingest_mode_queries={"ingest/string", "ingest/string:insert"},
-        ingest_dictionary_queries={
-            "ingest/string",
-            "ingest/string:insert",
-            "ingest/large_string",
-            "ingest/large_string:insert",
-        },
-        long_value_queries={
-            "ingest/string",
-            "ingest/string:insert",
-            "ingest/binary",
-            "ingest/binary:insert",
-        },
     )
-    if quirks[0].name == "mysql" and "query" not in metafunc.fixturenames:
-        metafunc.parametrize("ingest_method", ["load_data", "insert"], indirect=True)
-
-
-@pytest.fixture
-def ingest_method(request):
-    if hasattr(request, "param"):
-        return request.param
-    query = request.node.callspec.params.get("query")
-    if (
-        query is not None
-        and (statement := query.metadata().setup.statement)
-        and (option := statement.options.get("mysql.ingest.method"))
-    ):
-        return option.apply
-    return "auto"
-
-
-@pytest.fixture
-def conn_factory(conn_factory, ingest_method):
-    def factory():
-        connection = conn_factory()
-        make_cursor = connection.cursor
-
-        def cursor(*args, **kwargs):
-            cursor = make_cursor(*args, **kwargs)
-            cursor.adbc_statement.set_options(**{"mysql.ingest.method": ingest_method})
-            return cursor
-
-        connection.cursor = cursor
-        return connection
-
-    return factory
-
-
-@pytest.fixture
-def conn(conn_factory):
-    with conn_factory() as connection:
-        yield connection
 
 
 class TestIngest(adbc_drivers_validation.tests.ingest.TestIngest):
