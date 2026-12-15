@@ -48,6 +48,7 @@ const (
 	OptionValueZeroDatetimeBehaviorError         = "error"
 	OptionValueZeroDatetimeBehaviorConvertToNull = "convert_to_null"
 
+	OptionValueIngestMethodAuto     = "auto"
 	OptionValueIngestMethodLoadData = "load_data"
 	OptionValueIngestMethodInsert   = "insert"
 )
@@ -561,7 +562,7 @@ type mysqlStatement struct {
 	*sqlwrapper.StatementImplBase
 
 	zeroDatetimeBehavior zeroDatetimeBehavior
-	// An unset method prefers LOAD DATA but permits an INSERT fallback.
+	// The zero value uses automatic method selection.
 	ingestMethod string
 }
 
@@ -627,7 +628,7 @@ func (s *mysqlStatement) GetOption(ctx context.Context, key string) (string, err
 	switch key {
 	case OptionKeyIngestMethod:
 		if s.ingestMethod == "" {
-			return OptionValueIngestMethodLoadData, nil
+			return OptionValueIngestMethodAuto, nil
 		}
 		return s.ingestMethod, nil
 	case OptionKeyZeroDatetimeBehavior:
@@ -641,12 +642,12 @@ func (s *mysqlStatement) SetOption(ctx context.Context, key, value string) error
 	switch key {
 	case OptionKeyIngestMethod:
 		switch value {
-		case OptionValueIngestMethodLoadData, OptionValueIngestMethodInsert:
+		case OptionValueIngestMethodAuto, OptionValueIngestMethodLoadData, OptionValueIngestMethodInsert:
 			s.ingestMethod = value
 			return nil
 		default:
-			return s.Base().ErrorHelper.InvalidArgument("invalid %s value %q, expected %q or %q", key, value,
-				OptionValueIngestMethodLoadData, OptionValueIngestMethodInsert)
+			return s.Base().ErrorHelper.InvalidArgument("invalid %s value %q, expected %q, %q, or %q", key, value,
+				OptionValueIngestMethodAuto, OptionValueIngestMethodLoadData, OptionValueIngestMethodInsert)
 		}
 	case adbc.OptionValueIngestTargetDBSchema:
 		if value != "" {

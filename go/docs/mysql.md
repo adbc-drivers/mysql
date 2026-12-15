@@ -169,10 +169,10 @@ The column types and nullability in the `ReadRel`'s `base_schema` are not checke
 ## Options
 
 `mysql.ingest.method`
-: **Values:** `load_data`, `insert`. **Default:** `load_data` with INSERT fallback. **Scope:** Statement.
+: **Values:** `auto`, `load_data`, `insert`. **Default:** `auto`. **Scope:** Statement.
 
-  When this option is unset, use `LOAD DATA LOCAL INFILE` when available and
-  fall back to batched `INSERT` statements otherwise. Setting `insert`
+  Setting `auto` uses `LOAD DATA LOCAL INFILE` when available and
+  falls back to batched `INSERT` statements otherwise. Setting `insert`
   explicitly always uses batched `INSERT` statements. Setting `load_data`
   explicitly requires `local_infile` to be enabled and `NO_BACKSLASH_ESCAPES`
   to be disabled; it returns an error instead of falling back when these

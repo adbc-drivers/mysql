@@ -84,7 +84,7 @@ class MySQLQuirks(model.DriverQuirks):
                             "options": {
                                 "mysql.ingest.method": {
                                     "apply": method,
-                                    "revert": "load_data",
+                                    "revert": "auto",
                                 },
                             },
                         },
