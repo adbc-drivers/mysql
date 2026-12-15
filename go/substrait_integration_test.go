@@ -291,6 +291,18 @@ func (s *MySQLTestSuite) TestSubstraitFilter() {
 			expected: []int64{2, 4, 5},
 		},
 		{
+			// Row 3's f is NULL, so the first condition picks TRUE for it
+			name: "if_then",
+			cond: func(b builders) expr.Expression {
+				ifThen, err := expr.NewIfThen(
+					expr.IfThenPair{If: b.fn(cmp, "is_null", b.col(2)), Then: expr.NewPrimitiveLiteral(true, true)},
+					b.fn(cmp, "gt", b.col(2), expr.NewPrimitiveLiteral(float32(1), false)))
+				s.Require().NoError(err)
+				return ifThen
+			},
+			expected: []int64{2, 3, 4},
+		},
+		{
 			name: "in_list",
 			cond: func(b builders) expr.Expression {
 				return &expr.SingularOrList{Value: b.col(0), Options: []expr.Expression{
@@ -921,6 +933,56 @@ func (s *MySQLTestSuite) TestSubstraitProject() {
 				},
 				names:    []string{"x", "y"},
 				expected: "SELECT v AS x, flag AS y FROM substrait_project ORDER BY id",
+			},
+			{
+				// flag is NULL in row 5, so it falls through to id > 3
+				name: "if_then",
+				build: func(b builders) (plan.Rel, error) {
+					ifThen, err := expr.NewIfThen(
+						expr.IfThenPair{If: b.col(b.scan, 1), Then: b.col(b.scan, 2)},
+						expr.NewPrimitiveLiteral(int64(-1), true),
+						expr.IfThenPair{If: b.fn(cmp, "gt", b.col(b.scan, 0), b.i64(3)), Then: expr.NewPrimitiveLiteral(int64(0), true)})
+					if err != nil {
+						return nil, err
+					}
+					p, err := b.b.Project(b.scan, ifThen)
+					if err != nil {
+						return nil, err
+					}
+					return p.Remap(3)
+				},
+				names:    []string{"x"},
+				expected: "SELECT CASE WHEN flag <> 0 THEN v WHEN id > 3 THEN 0 ELSE -1 END AS x FROM substrait_project ORDER BY id",
+			},
+			{
+				// Without an else, rows that match no case are NULL. A NULL
+				// case never matches.
+				name: "switch",
+				build: func(b builders) (plan.Rel, error) {
+					sw, err := expr.NewSwitch(b.col(b.scan, 2), nil,
+						struct {
+							If   expr.Literal
+							Then expr.Expression
+						}{expr.NewPrimitiveLiteral(int64(10), false), b.col(b.scan, 0)},
+						struct {
+							If   expr.Literal
+							Then expr.Expression
+						}{expr.NewNullLiteral(&types.Int64Type{Nullability: types.NullabilityNullable}), b.i64(100)},
+						struct {
+							If   expr.Literal
+							Then expr.Expression
+						}{expr.NewPrimitiveLiteral(int64(50), false), b.i64(5)})
+					if err != nil {
+						return nil, err
+					}
+					p, err := b.b.Project(b.scan, sw)
+					if err != nil {
+						return nil, err
+					}
+					return p.Remap(3)
+				},
+				names:    []string{"x"},
+				expected: "SELECT CASE v WHEN 10 THEN id WHEN 50 THEN 5 END AS x FROM substrait_project ORDER BY id",
 			},
 		} {
 			s.Run(tc.name, func() {

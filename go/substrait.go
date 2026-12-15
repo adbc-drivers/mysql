@@ -877,6 +877,10 @@ func (t *substraitTranslator) exprToSQL(e *substraitpb.Expression, input []sqlEx
 		return t.singularOrListToSQL(e.SingularOrList, input)
 	case *substraitpb.Expression_MultiOrList_:
 		return t.multiOrListToSQL(e.MultiOrList, input)
+	case *substraitpb.Expression_IfThen_:
+		return t.ifThenToSQL(e.IfThen, input)
+	case *substraitpb.Expression_SwitchExpression_:
+		return t.switchToSQL(e.SwitchExpression, input)
 	case nil:
 		// Also covers expression types added in newer Substrait versions
 		return sqlExpr{}, substraitUnsupported("expression without a known type")
@@ -1101,10 +1105,12 @@ func sameType(a, b *substraitpb.Type) bool {
 	return true
 }
 
-func checkBoolean(name string, args []sqlExpr) error {
+// checkBoolean checks that args are booleans. what names the expression in
+// errors, such as "function and".
+func checkBoolean(what string, args []sqlExpr) error {
 	for _, arg := range args {
 		if arg.typ.GetBool() == nil {
-			return substraitInvalid("function %s expects boolean arguments", name)
+			return substraitInvalid("%s expects boolean arguments", what)
 		}
 	}
 	return nil
@@ -1263,6 +1269,99 @@ func (t *substraitTranslator) multiOrListToSQL(list *substraitpb.Expression_Mult
 	}, nil
 }
 
+// ifThenToSQL translates an if expression into a searched CASE. Like
+// Substrait, CASE takes the first branch whose condition is TRUE, skipping
+// FALSE and NULL ones.
+func (t *substraitTranslator) ifThenToSQL(ifThen *substraitpb.Expression_IfThen, input []sqlExpr) (sqlExpr, error) {
+	if len(ifThen.GetIfs()) == 0 {
+		return sqlExpr{}, substraitInvalid("if expression without if clauses")
+	}
+	var sb strings.Builder
+	sb.WriteString("(CASE")
+	results := make([]sqlExpr, 0, len(ifThen.GetIfs())+1)
+	for _, clause := range ifThen.GetIfs() {
+		if clause.GetIf() == nil || clause.GetThen() == nil {
+			return sqlExpr{}, substraitInvalid("if clause without a condition or result")
+		}
+		cond, err := t.exprToSQL(clause.GetIf(), input)
+		if err != nil {
+			return sqlExpr{}, err
+		}
+		if err := checkBoolean("if condition", []sqlExpr{cond}); err != nil {
+			return sqlExpr{}, err
+		}
+		then, err := t.exprToSQL(clause.GetThen(), input)
+		if err != nil {
+			return sqlExpr{}, err
+		}
+		results = append(results, then)
+		sb.WriteString(" WHEN " + cond.sql + " THEN " + then.sql)
+	}
+	return t.finishCase(&sb, "if expression", results, ifThen.GetElse(), input)
+}
+
+// switchToSQL translates a switch expression into a simple CASE, which
+// compares the match value with each literal using =. A NULL match value or
+// literal never matches.
+func (t *substraitTranslator) switchToSQL(sw *substraitpb.Expression_SwitchExpression, input []sqlExpr) (sqlExpr, error) {
+	if sw.GetMatch() == nil {
+		return sqlExpr{}, substraitInvalid("switch expression without a match value")
+	}
+	if len(sw.GetIfs()) == 0 {
+		return sqlExpr{}, substraitInvalid("switch expression without cases")
+	}
+	match, err := t.exprToSQL(sw.GetMatch(), input)
+	if err != nil {
+		return sqlExpr{}, err
+	}
+	var sb strings.Builder
+	sb.WriteString("(CASE " + match.sql)
+	values := []sqlExpr{match}
+	results := make([]sqlExpr, 0, len(sw.GetIfs())+1)
+	for _, clause := range sw.GetIfs() {
+		if clause.GetIf() == nil || clause.GetThen() == nil {
+			return sqlExpr{}, substraitInvalid("switch case without a value or result")
+		}
+		value, err := literalToSQL(clause.GetIf())
+		if err != nil {
+			return sqlExpr{}, err
+		}
+		values = append(values, value)
+		then, err := t.exprToSQL(clause.GetThen(), input)
+		if err != nil {
+			return sqlExpr{}, err
+		}
+		results = append(results, then)
+		sb.WriteString(" WHEN " + value.sql + " THEN " + then.sql)
+	}
+	// The cases are compared with the match value, like an IN list
+	if err := checkComparable("switch expression", values); err != nil {
+		return sqlExpr{}, err
+	}
+	return t.finishCase(&sb, "switch expression", results, sw.GetElse(), input)
+}
+
+// finishCase adds the ELSE branch, if any, to a CASE expression, and checks
+// that all its results have the same type. Without an ELSE branch, CASE
+// returns NULL when no branch is taken.
+func (t *substraitTranslator) finishCase(sb *strings.Builder, what string, results []sqlExpr, elseExpr *substraitpb.Expression, input []sqlExpr) (sqlExpr, error) {
+	if elseExpr != nil {
+		e, err := t.exprToSQL(elseExpr, input)
+		if err != nil {
+			return sqlExpr{}, err
+		}
+		results = append(results, e)
+		sb.WriteString(" ELSE " + e.sql)
+	}
+	sb.WriteString(" END)")
+	for _, result := range results[1:] {
+		if !sameType(result.typ, results[0].typ) {
+			return sqlExpr{}, substraitInvalid("%s has results of different types", what)
+		}
+	}
+	return sqlExpr{sql: sb.String(), typ: results[0].typ}, nil
+}
+
 // rowToSQL writes a row constructor. A single field is written as is, since
 // MySQL reads (x) as x anyway.
 func rowToSQL(fields []string) string {
@@ -1302,7 +1401,7 @@ func functionToSQL(decl extensionFunction, args []sqlExpr) (string, error) {
 			if err := arity(1); err != nil {
 				return "", err
 			}
-			if err := checkBoolean(decl.name, args); err != nil {
+			if err := checkBoolean("function "+decl.name, args); err != nil {
 				return "", err
 			}
 			return "(" + args[0].sql + " " + test + ")", nil
@@ -1338,7 +1437,7 @@ func functionToSQL(decl extensionFunction, args []sqlExpr) (string, error) {
 	case urnFunctionsBoolean:
 		switch decl.name {
 		case "and", "or":
-			if err := checkBoolean(decl.name, args); err != nil {
+			if err := checkBoolean("function "+decl.name, args); err != nil {
 				return "", err
 			}
 			if len(args) == 0 {
@@ -1357,7 +1456,7 @@ func functionToSQL(decl extensionFunction, args []sqlExpr) (string, error) {
 			if err := arity(2); err != nil {
 				return "", err
 			}
-			if err := checkBoolean(decl.name, args); err != nil {
+			if err := checkBoolean("function "+decl.name, args); err != nil {
 				return "", err
 			}
 			if decl.name == "and_not" {
@@ -1368,7 +1467,7 @@ func functionToSQL(decl extensionFunction, args []sqlExpr) (string, error) {
 			if err := arity(1); err != nil {
 				return "", err
 			}
-			if err := checkBoolean(decl.name, args); err != nil {
+			if err := checkBoolean("function "+decl.name, args); err != nil {
 				return "", err
 			}
 			return "(NOT " + args[0].sql + ")", nil

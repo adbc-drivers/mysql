@@ -58,6 +58,8 @@ supported_expressions:
 - "LITERAL"
 - "SELECTION"
 - "SCALAR_FUNCTION"
+- "IF_THEN"
+- "SWITCH"
 - "SINGULAR_OR_LIST"
 - "MULTI_OR_LIST"
 supported_scalar_functions:
