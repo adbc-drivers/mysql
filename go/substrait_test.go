@@ -847,8 +847,6 @@ func TestSubstraitFilterErrors(t *testing.T) {
 			},
 		},
 		{
-			// MariaDB would round 0.205 to the other side's scale when using
-			// an index
 			name: "decimal_scale_mismatch",
 			cond: func(f filterBuilders) expr.Expression {
 				return f.fn(urnComparison, "equal", decimalLit(f.t, "1.05"), decimalLit(f.t, "2.05"))
@@ -1737,9 +1735,8 @@ func TestSubstraitSortSQL(t *testing.T) {
 	}
 }
 
-// TestSubstraitSortConstantKeys checks that keys built only from constants
-// are dropped, since MariaDB reads boolean constants, even ones it has to
-// fold like NOT FALSE, as column positions.
+// TestSubstraitSortConstantKeys checks that integer literals are omitted to
+// avoid column positions, while boolean expressions can be sorted directly.
 func TestSubstraitSortConstantKeys(t *testing.T) {
 	const selectAll = "SELECT `id` AS `a`, `name` AS `b`, `weird``col` AS `c` FROM `t`"
 	for _, tc := range []struct {
@@ -1747,19 +1744,20 @@ func TestSubstraitSortConstantKeys(t *testing.T) {
 		key      func(f filterBuilders) expr.Expression
 		expected string
 	}{
-		{"boolean_literal", func(f filterBuilders) expr.Expression { return lit(true) }, selectAll},
-		{"empty_and", func(f filterBuilders) expr.Expression { return f.fn(urnBoolean, "and") }, selectAll},
-		{"empty_or", func(f filterBuilders) expr.Expression { return f.fn(urnBoolean, "or") }, selectAll},
-		{"and_of_literal", func(f filterBuilders) expr.Expression { return f.fn(urnBoolean, "and", lit(true)) }, selectAll},
-		{"or_of_literal", func(f filterBuilders) expr.Expression { return f.fn(urnBoolean, "or", lit(false)) }, selectAll},
-		{"not_of_literal", func(f filterBuilders) expr.Expression { return f.fn(urnBoolean, "not", lit(false)) }, selectAll},
+		{"integer_literal", func(f filterBuilders) expr.Expression { return lit(int64(2)) }, selectAll},
+		{"boolean_literal", func(f filterBuilders) expr.Expression { return lit(true) }, selectAll + " ORDER BY TRUE ASC"},
+		{"empty_and", func(f filterBuilders) expr.Expression { return f.fn(urnBoolean, "and") }, selectAll + " ORDER BY TRUE ASC"},
+		{"empty_or", func(f filterBuilders) expr.Expression { return f.fn(urnBoolean, "or") }, selectAll + " ORDER BY FALSE ASC"},
+		{"and_of_literal", func(f filterBuilders) expr.Expression { return f.fn(urnBoolean, "and", lit(true)) }, selectAll + " ORDER BY (TRUE) ASC"},
+		{"or_of_literal", func(f filterBuilders) expr.Expression { return f.fn(urnBoolean, "or", lit(false)) }, selectAll + " ORDER BY (FALSE) ASC"},
+		{"not_of_literal", func(f filterBuilders) expr.Expression { return f.fn(urnBoolean, "not", lit(false)) }, selectAll + " ORDER BY (NOT FALSE) ASC"},
 		{"nested", func(f filterBuilders) expr.Expression {
 			return f.fn(urnBoolean, "and", f.fn(urnBoolean, "not", f.fn(urnBoolean, "not", lit(true))))
-		}, selectAll},
+		}, selectAll + " ORDER BY ((NOT (NOT TRUE))) ASC"},
 		{"comparison_of_literals", func(f filterBuilders) expr.Expression {
 			return f.fn(urnComparison, "lt", lit(int64(1)), lit(int64(2)))
-		}, selectAll},
-		{"is_null_of_literal", func(f filterBuilders) expr.Expression { return f.fn(urnComparison, "is_null", lit(int64(1))) }, selectAll},
+		}, selectAll + " ORDER BY (1 < 2) ASC"},
+		{"is_null_of_literal", func(f filterBuilders) expr.Expression { return f.fn(urnComparison, "is_null", lit(int64(1))) }, selectAll + " ORDER BY (1 <=> NULL) ASC"},
 		{"with_column", func(f filterBuilders) expr.Expression {
 			return f.fn(urnComparison, "lt", lit(int64(1)), f.col(0))
 		}, selectAll + " ORDER BY (1 < `t`.`id`) ASC"},

@@ -1081,7 +1081,6 @@ func (s *MySQLTestSuite) TestSubstraitProject() {
 			expected: []int64{5, 1, 4, 3, 2},
 		},
 		{
-			// MariaDB would read NOT FALSE as column position 1, which is id
 			name: "sort_by_constant_boolean",
 			build: func(b builders) (plan.Rel, error) {
 				return b.b.Sort(b.scan,

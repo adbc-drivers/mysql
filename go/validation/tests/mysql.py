@@ -108,6 +108,7 @@ class MariaDBQuirks(MySQLQuirks):
     setup = model.DriverSetup(
         database={
             "uri": model.FromEnv("MARIADB_DSN"),
+            "mysql.vendor": "mariadb",
         },
         connection={},
         statement={},
