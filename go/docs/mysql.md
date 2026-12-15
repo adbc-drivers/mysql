@@ -134,6 +134,16 @@ con = dbapi.connect(
 
 MySQL only has databases. The driver treats MySQL databases as catalogs and leaves schemas empty. To explicitly specify the database name when querying the catalog, bulk ingesting, or in other operations, pass it as the ADBC catalog.
 
+### Bulk Ingestion
+
+Bulk ingestion uses `LOAD DATA LOCAL INFILE` when the server enables
+`local_infile` and the session does not use `NO_BACKSLASH_ESCAPES`. Otherwise,
+it uses batched `INSERT` statements. Select a method explicitly with the
+`mysql.ingest.method` statement option.
+
+Server warnings are reported as errors. An unsuccessful load may have inserted
+some rows.
+
 ### Substrait
 
 The driver accepts Substrait plans via `AdbcStatementSetSubstraitPlan` by translating them to SQL. The supported relations, expressions, functions and types are listed in the driver's [Substrait dialect](https://github.com/adbc-drivers/mysql/blob/main/go/substrait_dialect.yaml). Plans that use anything else return `ADBC_STATUS_NOT_IMPLEMENTED`, and malformed plans return `ADBC_STATUS_INVALID_ARGUMENT`.
@@ -160,6 +170,16 @@ The column types and nullability in the `ReadRel`'s `base_schema` are not checke
 {{ types|safe }}
 
 ## Options
+
+`mysql.ingest.method`
+: **Values:** `auto`, `load_data`, `insert`. **Default:** `auto`. **Scope:** Statement.
+
+  Setting `auto` uses `LOAD DATA LOCAL INFILE` when available and
+  falls back to batched `INSERT` statements otherwise. Setting `insert`
+  explicitly always uses batched `INSERT` statements. Setting `load_data`
+  explicitly requires `local_infile` to be enabled and `NO_BACKSLASH_ESCAPES`
+  to be disabled; it returns an error instead of falling back when these
+  requirements are not met.
 
 `mysql.query.zero_datetime_behavior`
 : **Values:** `error`, `convert_to_null`. **Default:** `error`.

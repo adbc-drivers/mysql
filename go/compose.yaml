@@ -16,6 +16,7 @@ name: mysql
 services:
   test-service:
     image: mysql:9.7
+    command: ["--local-infile=1"]
     depends_on:
       otel-collector:
         condition: service_started
