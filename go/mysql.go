@@ -40,6 +40,7 @@ const (
 	OptionKeyOIDCToken            = "mysql.auth.oidc.token"
 	OptionKeyZeroDatetimeBehavior = "mysql.query.zero_datetime_behavior"
 	OptionKeyIngestMethod         = "mysql.ingest.method"
+	OptionKeyTinyInt1Type         = "mysql.query.tinyint1_type"
 
 	OptionValueVendorMySQL    = "mysql"
 	OptionValueVendorMariaDB  = "mariadb"
@@ -51,7 +52,31 @@ const (
 	OptionValueIngestMethodAuto     = "auto"
 	OptionValueIngestMethodLoadData = "load_data"
 	OptionValueIngestMethodInsert   = "insert"
+
+	OptionValueTinyInt1TypeInt8 = "int8"
+	OptionValueTinyInt1TypeBool = "bool"
 )
+
+// parseTinyInt1Type reports whether a mysql.query.tinyint1_type value reads
+// signed TINYINT(1) columns as booleans. The default is int8.
+func parseTinyInt1Type(value string) (bool, error) {
+	switch value {
+	case "", OptionValueTinyInt1TypeInt8:
+		return false, nil
+	case OptionValueTinyInt1TypeBool:
+		return true, nil
+	default:
+		return false, fmt.Errorf("invalid %s value %q, expected %q or %q",
+			OptionKeyTinyInt1Type, value, OptionValueTinyInt1TypeInt8, OptionValueTinyInt1TypeBool)
+	}
+}
+
+func tinyInt1TypeString(isBool bool) string {
+	if isBool {
+		return OptionValueTinyInt1TypeBool
+	}
+	return OptionValueTinyInt1TypeInt8
+}
 
 type zeroDatetimeBehavior int
 
@@ -463,6 +488,9 @@ type mysqlConnectionImpl struct {
 	version              string
 	vendor               string
 	zeroDatetimeBehavior zeroDatetimeBehavior
+	// tinyInt1IsBool is whether the client reads signed TINYINT(1) columns as
+	// booleans, so GetTableSchema can do the same
+	tinyInt1IsBool bool
 }
 
 // implements BulkIngester interface
@@ -491,10 +519,12 @@ func (f *mysqlConnectionFactory) CreateConnection(
 	conn *sqlwrapper.ConnectionImplBase,
 ) (sqlwrapper.ConnectionImpl, error) {
 	// Wrap the pre-built sqlwrapper connection with MySQL-specific functionality
+	db := conn.Database.Derived.(*mysqlDatabase)
 	c := &mysqlConnectionImpl{
 		ConnectionImplBase:   conn,
-		vendor:               conn.Database.Derived.(*mysqlDatabase).vendor,
-		zeroDatetimeBehavior: conn.Database.Derived.(*mysqlDatabase).zeroDatetimeBehavior,
+		vendor:               db.vendor,
+		zeroDatetimeBehavior: db.zeroDatetimeBehavior,
+		tinyInt1IsBool:       db.tinyInt1IsBool != nil && *db.tinyInt1IsBool,
 	}
 	if c.vendor == OptionValueVendorMySQL {
 		if err := c.Conn.QueryRowContext(ctx, "SELECT CONNECTION_ID(), @@server_uuid").Scan(&c.sessionID, &c.serverUUID); err != nil {
@@ -516,6 +546,11 @@ type mysqlDatabase struct {
 
 	vendor               string
 	zeroDatetimeBehavior zeroDatetimeBehavior
+	// tinyInt1IsBool is whether the pool's client reads signed TINYINT(1)
+	// columns as booleans. The pool is configured when the database is
+	// created, so it's set once, right after that, and can't change. It's
+	// nil until then.
+	tinyInt1IsBool *bool
 }
 
 func (db *mysqlDatabase) SetOptions(ctx context.Context, opts map[string]string) error {
@@ -533,6 +568,8 @@ func (db *mysqlDatabase) GetOption(ctx context.Context, key string) (string, err
 		return db.vendor, nil
 	case OptionKeyZeroDatetimeBehavior:
 		return db.zeroDatetimeBehavior.String(), nil
+	case OptionKeyTinyInt1Type:
+		return tinyInt1TypeString(db.tinyInt1IsBool != nil && *db.tinyInt1IsBool), nil
 	default:
 		return db.DatabaseImplBase.GetOption(ctx, key)
 	}
@@ -552,6 +589,16 @@ func (db *mysqlDatabase) SetOption(ctx context.Context, key, value string) error
 			return err
 		}
 		db.zeroDatetimeBehavior = behavior
+		return nil
+	case OptionKeyTinyInt1Type:
+		isBool, err := parseTinyInt1Type(value)
+		if err != nil {
+			return db.ErrorHelper.InvalidArgument("%s", err)
+		}
+		if db.tinyInt1IsBool != nil && isBool != *db.tinyInt1IsBool {
+			return db.ErrorHelper.InvalidState("%s can only be set when the database is created", OptionKeyTinyInt1Type)
+		}
+		db.tinyInt1IsBool = &isBool
 		return nil
 	default:
 		return db.DatabaseImplBase.SetOption(ctx, key, value)
@@ -679,7 +726,11 @@ func (d *mysqlDriver) NewDatabaseWithContext(ctx context.Context, opts map[strin
 	if err != nil {
 		return nil, err
 	}
-	if err := db.SetOptions(ctx, map[string]string{OptionKeyVendor: opts[OptionKeyVendor]}); err != nil {
+	if err := db.SetOptions(ctx, map[string]string{
+		OptionKeyVendor: opts[OptionKeyVendor],
+		// The same value CreateDB configured the pool with
+		OptionKeyTinyInt1Type: opts[OptionKeyTinyInt1Type],
+	}); err != nil {
 		return nil, errors.Join(err, db.Close(ctx))
 	}
 	return db, nil
