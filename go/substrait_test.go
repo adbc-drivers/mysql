@@ -497,6 +497,31 @@ func lit[T int8 | int16 | int32 | int64 | float32 | float64 | bool | types.Date]
 	return expr.NewPrimitiveLiteral(v, false)
 }
 
+// ifThen builds an if expression, whose last argument is the else.
+func ifThen(t *testing.T, args ...expr.Expression) expr.Expression {
+	t.Helper()
+	var pairs []expr.IfThenPair
+	for i := 0; i+1 < len(args); i += 2 {
+		pairs = append(pairs, expr.IfThenPair{If: args[i], Then: args[i+1]})
+	}
+	e, err := expr.NewIfThen(pairs[0], args[len(args)-1], pairs[1:]...)
+	require.NoError(t, err)
+	return e
+}
+
+type switchCase = struct {
+	If   expr.Literal
+	Then expr.Expression
+}
+
+// switchExpr builds a switch expression with an optional else.
+func switchExpr(t *testing.T, match, elseExpr expr.Expression, cases ...switchCase) expr.Expression {
+	t.Helper()
+	e, err := expr.NewSwitch(match, elseExpr, cases...)
+	require.NoError(t, err)
+	return e
+}
+
 func decimalLit(t *testing.T, v string) expr.Expression {
 	l, err := literal.NewDecimalFromString(v, false)
 	require.NoError(t, err)
@@ -656,6 +681,36 @@ func TestSubstraitFilterSQL(t *testing.T) {
 			expected: "SELECT `id` AS `id` FROM `t` WHERE FALSE",
 		},
 		{
+			name: "if_then",
+			cond: func(f filterBuilders) expr.Expression {
+				return ifThen(f.t,
+					f.fn(urnComparison, "gt", f.col(0), lit(int64(5))), expr.NewPrimitiveLiteral(true, true),
+					f.fn(urnComparison, "is_null", f.col(2)), expr.NewPrimitiveLiteral(false, true),
+					f.fn(urnComparison, "gt", f.col(2), lit(1.5)))
+			},
+			expected: "SELECT `id` AS `id` FROM `t` WHERE (CASE WHEN (`id` > 5) THEN TRUE WHEN (`weird``col` <=> NULL) THEN FALSE ELSE (`weird``col` > 1.5e+00) END)",
+		},
+		{
+			// An if expression without an else is NULL when no condition holds
+			name: "if_then_without_else",
+			cond: func(f filterBuilders) expr.Expression {
+				return ifThen(f.t, f.fn(urnComparison, "gt", f.col(0), lit(int64(5))), lit(true), lit(false))
+			},
+			adjust: func(p *substraitpb.Plan) {
+				filterInput(p).Condition.GetIfThen().Else = nil
+			},
+			expected: "SELECT `id` AS `id` FROM `t` WHERE (CASE WHEN (`id` > 5) THEN TRUE END)",
+		},
+		{
+			name: "switch",
+			cond: func(f filterBuilders) expr.Expression {
+				return switchExpr(f.t, f.col(0), lit(false),
+					switchCase{expr.NewPrimitiveLiteral(int64(1), false), f.fn(urnComparison, "is_null", f.col(2))},
+					switchCase{expr.NewNullLiteral(&types.Int64Type{Nullability: types.NullabilityNullable}), lit(true)})
+			},
+			expected: "SELECT `id` AS `id` FROM `t` WHERE (CASE `id` WHEN 1 THEN (`weird``col` <=> NULL) WHEN NULL THEN TRUE ELSE FALSE END)",
+		},
+		{
 			// The second filter's field reference points into the first
 			// filter's emitted columns
 			name: "stacked_filters_with_emit",
@@ -769,6 +824,78 @@ func TestSubstraitFilterErrors(t *testing.T) {
 				return &expr.SingularOrList{Value: f.col(0), Options: []expr.Expression{lit(int64(1))}}
 			},
 			adjust: func(p *substraitpb.Plan) { condition(p).GetSingularOrList().Value = nil },
+		},
+		{
+			name:   "if_then_without_clauses",
+			cond:   func(f filterBuilders) expr.Expression { return ifThen(f.t, lit(true), lit(true), lit(false)) },
+			adjust: func(p *substraitpb.Plan) { condition(p).GetIfThen().Ifs = nil },
+		},
+		{
+			name:   "if_clause_without_result",
+			cond:   func(f filterBuilders) expr.Expression { return ifThen(f.t, lit(true), lit(true), lit(false)) },
+			adjust: func(p *substraitpb.Plan) { condition(p).GetIfThen().Ifs[0].Then = nil },
+		},
+		{
+			name: "if_condition_not_boolean",
+			cond: func(f filterBuilders) expr.Expression { return ifThen(f.t, lit(true), lit(true), lit(false)) },
+			adjust: func(p *substraitpb.Plan) {
+				condition(p).GetIfThen().Ifs[0].If = expr.NewPrimitiveLiteral(int64(1), false).ToProto()
+			},
+		},
+		{
+			name: "if_then_results_of_different_types",
+			cond: func(f filterBuilders) expr.Expression { return ifThen(f.t, lit(true), lit(true), lit(false)) },
+			adjust: func(p *substraitpb.Plan) {
+				condition(p).GetIfThen().Else = expr.NewPrimitiveLiteral(int64(1), false).ToProto()
+			},
+		},
+		{
+			name: "if_then_unsupported_result",
+			cond: func(f filterBuilders) expr.Expression { return ifThen(f.t, lit(true), lit(true), lit(false)) },
+			adjust: func(p *substraitpb.Plan) {
+				condition(p).GetIfThen().Else = &substraitpb.Expression{}
+			},
+			unsupported: true,
+		},
+		{
+			name: "switch_without_match",
+			cond: func(f filterBuilders) expr.Expression {
+				return switchExpr(f.t, f.col(0), lit(false), switchCase{expr.NewPrimitiveLiteral(int64(1), false), lit(true)})
+			},
+			adjust: func(p *substraitpb.Plan) { condition(p).GetSwitchExpression().Match = nil },
+		},
+		{
+			name: "switch_without_cases",
+			cond: func(f filterBuilders) expr.Expression {
+				return switchExpr(f.t, f.col(0), lit(false), switchCase{expr.NewPrimitiveLiteral(int64(1), false), lit(true)})
+			},
+			adjust: func(p *substraitpb.Plan) { condition(p).GetSwitchExpression().Ifs = nil },
+		},
+		{
+			name: "switch_value_of_different_type",
+			cond: func(f filterBuilders) expr.Expression {
+				return switchExpr(f.t, f.col(0), lit(false), switchCase{expr.NewPrimitiveLiteral(int64(1), false), lit(true)})
+			},
+			adjust: func(p *substraitpb.Plan) {
+				condition(p).GetSwitchExpression().Ifs[0].If = expr.NewPrimitiveLiteral(int32(1), false).ToProto().GetLiteral()
+			},
+		},
+		{
+			name: "switch_results_of_different_types",
+			cond: func(f filterBuilders) expr.Expression {
+				return switchExpr(f.t, f.col(0), lit(false), switchCase{expr.NewPrimitiveLiteral(int64(1), false), lit(true)})
+			},
+			adjust: func(p *substraitpb.Plan) {
+				condition(p).GetSwitchExpression().Else = expr.NewPrimitiveLiteral(int64(1), false).ToProto()
+			},
+		},
+		{
+			// Strings compare by collation
+			name: "switch_on_string",
+			cond: func(f filterBuilders) expr.Expression {
+				return switchExpr(f.t, f.col(1), lit(false), switchCase{expr.NewNullLiteral(&types.StringType{Nullability: types.NullabilityNullable}), lit(true)})
+			},
+			unsupported: true,
 		},
 		{
 			name: "string_in_list",
@@ -1029,14 +1156,11 @@ func TestSubstraitFilterErrors(t *testing.T) {
 			unsupported: true,
 		},
 		{
-			name: "if_then",
+			name: "cast",
 			cond: eq,
 			adjust: func(p *substraitpb.Plan) {
-				filterInput(p).Condition = &substraitpb.Expression{RexType: &substraitpb.Expression_IfThen_{
-					IfThen: &substraitpb.Expression_IfThen{
-						Ifs:  []*substraitpb.Expression_IfThen_IfClause{{If: condition(p), Then: condition(p)}},
-						Else: condition(p),
-					},
+				filterInput(p).Condition = &substraitpb.Expression{RexType: &substraitpb.Expression_Cast_{
+					Cast: &substraitpb.Expression_Cast{Type: boolType, Input: arg(p, 0)},
 				}}
 			},
 			unsupported: true,
@@ -2069,6 +2193,17 @@ func TestSubstraitProjectSQL(t *testing.T) {
 			}),
 			names:    []string{"a"},
 			expected: "SELECT (`id` IN (1, 2)) AS `a` FROM `t`",
+		},
+		{
+			// A switch without an else is NULL when no case matches
+			name: "switch",
+			build: project(func(f filterBuilders) []expr.Expression {
+				return []expr.Expression{switchExpr(f.t, f.col(2), nil,
+					switchCase{expr.NewPrimitiveLiteral(1.5, false), f.col(0)},
+					switchCase{expr.NewPrimitiveLiteral(2.5, false), lit(int64(7))})}
+			}),
+			names:    []string{"a"},
+			expected: "SELECT (CASE `weird``col` WHEN 1.5e+00 THEN `id` WHEN 2.5e+00 THEN 7 END) AS `a` FROM `t`",
 		},
 		{
 			name: "literals",
