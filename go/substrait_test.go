@@ -178,9 +178,9 @@ func TestSubstraitErrors(t *testing.T) {
 			unsupported: true,
 		},
 		{
-			name: "aggregate_rel",
+			name: "join_rel",
 			plan: func() *substraitpb.Plan {
-				return rootPlan(&substraitpb.Rel{RelType: &substraitpb.Rel_Aggregate{Aggregate: &substraitpb.AggregateRel{}}}, "id")
+				return rootPlan(&substraitpb.Rel{RelType: &substraitpb.Rel_Join{Join: &substraitpb.JoinRel{}}}, "id")
 			},
 			unsupported: true,
 		},
@@ -1859,8 +1859,9 @@ func TestSubstraitSortSQL(t *testing.T) {
 	}
 }
 
-// TestSubstraitSortConstantKeys checks that integer literals are omitted to
-// avoid column positions, while boolean expressions can be sorted directly.
+// TestSubstraitSortConstantKeys checks that integer literals, including
+// decimals without a scale, are omitted to avoid column positions, while
+// boolean expressions can be sorted directly.
 func TestSubstraitSortConstantKeys(t *testing.T) {
 	const selectAll = "SELECT `id` AS `a`, `name` AS `b`, `weird``col` AS `c` FROM `t`"
 	for _, tc := range []struct {
@@ -1869,6 +1870,8 @@ func TestSubstraitSortConstantKeys(t *testing.T) {
 		expected string
 	}{
 		{"integer_literal", func(f filterBuilders) expr.Expression { return lit(int64(2)) }, selectAll},
+		{"decimal_literal_without_scale", func(f filterBuilders) expr.Expression { return decimalLit(f.t, "2") }, selectAll},
+		{"decimal_literal", func(f filterBuilders) expr.Expression { return decimalLit(f.t, "2.5") }, selectAll + " ORDER BY 2.5 ASC"},
 		{"boolean_literal", func(f filterBuilders) expr.Expression { return lit(true) }, selectAll + " ORDER BY TRUE ASC"},
 		{"empty_and", func(f filterBuilders) expr.Expression { return f.fn(urnBoolean, "and") }, selectAll + " ORDER BY TRUE ASC"},
 		{"empty_or", func(f filterBuilders) expr.Expression { return f.fn(urnBoolean, "or") }, selectAll + " ORDER BY FALSE ASC"},
@@ -2492,6 +2495,493 @@ func TestSubstraitProjectErrors(t *testing.T) {
 				return f.b.Project(f.scan, f.col(0), f.fn(urnComparison, "is_null", f.col(0)))
 			}, "a", "b", "c", "d", "e")
 			tc.adjust(p.GetRelations()[0].GetRoot().GetInput().GetProject())
+			_, err := planToSQL(p)
+			require.Error(t, err)
+			if tc.unsupported {
+				assert.ErrorIs(t, err, errSubstraitUnsupported)
+			} else {
+				assert.ErrorIs(t, err, errSubstraitInvalid)
+			}
+		})
+	}
+}
+
+const (
+	urnAggregateGeneric = "extension:io.substrait:functions_aggregate_generic"
+	urnArithmetic       = "extension:io.substrait:functions_arithmetic"
+)
+
+// measure builds a measure of an aggregate function, with an optional filter.
+func (f filterBuilders) measure(urn, name string, filter expr.Expression, args ...types.FuncArg) plan.AggRelMeasure {
+	fn, err := f.b.AggregateFn(urn, name, nil, args...)
+	require.NoError(f.t, err)
+	return f.b.Measure(fn, filter)
+}
+
+// aggregateInput returns the AggregateRel under a plan's root, or under the
+// relations above it.
+func aggregateInput(p *substraitpb.Plan) *substraitpb.AggregateRel {
+	rel := p.GetRelations()[0].GetRoot().GetInput()
+	for rel.GetAggregate() == nil {
+		switch r := rel.GetRelType().(type) {
+		case *substraitpb.Rel_Filter:
+			rel = r.Filter.GetInput()
+		case *substraitpb.Rel_Fetch:
+			rel = r.Fetch.GetInput()
+		case *substraitpb.Rel_Sort:
+			rel = r.Sort.GetInput()
+		case *substraitpb.Rel_Project:
+			rel = r.Project.GetInput()
+		default:
+			return nil
+		}
+	}
+	return rel.GetAggregate()
+}
+
+func TestSubstraitAggregateSQL(t *testing.T) {
+	countStar := func(f filterBuilders) plan.AggRelMeasure { return f.measure(urnAggregateGeneric, "count", nil) }
+	for _, tc := range []struct {
+		name     string
+		build    func(f filterBuilders) (plan.Rel, error)
+		adjust   func(p *substraitpb.Plan)
+		names    []string
+		expected string
+	}{
+		{
+			name: "global",
+			build: func(f filterBuilders) (plan.Rel, error) {
+				return f.b.AggregateColumns(f.scan, []plan.AggRelMeasure{
+					countStar(f),
+					f.measure(urnAggregateGeneric, "count:any", nil, f.col(1)),
+					f.measure(urnArithmetic, "sum", nil, f.col(0)),
+					f.measure(urnArithmetic, "sum0", nil, f.col(0)),
+					f.measure(urnArithmetic, "avg", nil, f.col(2)),
+					f.measure(urnArithmetic, "min", nil, f.col(2)),
+					f.measure(urnArithmetic, "max", nil, f.col(0)),
+				})
+			},
+			names: []string{"a", "b", "c", "d", "e", "f", "g"},
+			expected: "SELECT COUNT(*) AS `a`, COUNT(`name`) AS `b`, SUM(`id`) AS `c`, COALESCE(SUM(`id`), 0) AS `d`, " +
+				"AVG(`weird``col`) AS `e`, MIN(`weird``col`) AS `f`, MAX(`id`) AS `g` FROM `t`",
+		},
+		{
+			name: "group_by",
+			build: func(f filterBuilders) (plan.Rel, error) {
+				return f.b.AggregateColumns(f.scan, []plan.AggRelMeasure{f.measure(urnArithmetic, "sum", nil, f.col(2))}, 0)
+			},
+			names:    []string{"id", "s"},
+			expected: "SELECT `id` AS `id`, SUM(`weird``col`) AS `s` FROM `t` GROUP BY `id`",
+		},
+		{
+			// Grouping without measures, as for SELECT DISTINCT
+			name: "group_by_without_measures",
+			build: func(f filterBuilders) (plan.Rel, error) {
+				return f.b.AggregateColumns(f.scan, nil, 2, 0)
+			},
+			names:    []string{"w", "id"},
+			expected: "SELECT `weird``col` AS `w`, `id` AS `id` FROM `t` GROUP BY `weird``col`, `id`",
+		},
+		{
+			name: "group_by_expression",
+			build: func(f filterBuilders) (plan.Rel, error) {
+				return f.b.AggregateExprs(f.scan, []plan.AggRelMeasure{countStar(f)},
+					[]expr.Expression{f.fn(urnComparison, "gt", f.col(0), lit(int64(5)))})
+			},
+			names:    []string{"k", "n"},
+			expected: "SELECT (`id` > 5) AS `k`, COUNT(*) AS `n` FROM `t` GROUP BY (`id` > 5)",
+		},
+		{
+			// MySQL would read 5 as a column position. Without another key,
+			// GROUP BY NULL still makes one group, and none for no rows.
+			name: "group_by_integer_literal",
+			build: func(f filterBuilders) (plan.Rel, error) {
+				return f.b.AggregateExprs(f.scan, []plan.AggRelMeasure{countStar(f)}, []expr.Expression{lit(int64(5))})
+			},
+			names:    []string{"k", "n"},
+			expected: "SELECT 5 AS `k`, COUNT(*) AS `n` FROM `t` GROUP BY NULL",
+		},
+		{
+			// A decimal without a scale is written as an integer
+			name: "group_by_decimal_literal_without_scale",
+			build: func(f filterBuilders) (plan.Rel, error) {
+				return f.b.AggregateExprs(f.scan, []plan.AggRelMeasure{countStar(f)}, []expr.Expression{decimalLit(f.t, "2"), f.col(0)})
+			},
+			names:    []string{"k", "id", "n"},
+			expected: "SELECT 2 AS `k`, `id` AS `id`, COUNT(*) AS `n` FROM `t` GROUP BY `id`",
+		},
+		{
+			name: "group_by_decimal_literal",
+			build: func(f filterBuilders) (plan.Rel, error) {
+				return f.b.AggregateExprs(f.scan, []plan.AggRelMeasure{countStar(f)}, []expr.Expression{decimalLit(f.t, "2.5")})
+			},
+			names:    []string{"k", "n"},
+			expected: "SELECT 2.5 AS `k`, COUNT(*) AS `n` FROM `t` GROUP BY 2.5",
+		},
+		{
+			name: "group_by_integer_literal_and_column",
+			build: func(f filterBuilders) (plan.Rel, error) {
+				return f.b.AggregateExprs(f.scan, []plan.AggRelMeasure{countStar(f)}, []expr.Expression{lit(int64(5)), f.col(0)})
+			},
+			names:    []string{"k", "id", "n"},
+			expected: "SELECT 5 AS `k`, `id` AS `id`, COUNT(*) AS `n` FROM `t` GROUP BY `id`",
+		},
+		{
+			// An empty grouping set folds all rows into one, like no grouping
+			// sets
+			name: "empty_grouping_set",
+			build: func(f filterBuilders) (plan.Rel, error) {
+				return f.b.AggregateExprs(f.scan, []plan.AggRelMeasure{countStar(f)}, []expr.Expression{})
+			},
+			names:    []string{"n"},
+			expected: "SELECT COUNT(*) AS `n` FROM `t`",
+		},
+		{
+			name: "deprecated_grouping_expressions",
+			build: func(f filterBuilders) (plan.Rel, error) {
+				return f.b.AggregateColumns(f.scan, []plan.AggRelMeasure{countStar(f)}, 0)
+			},
+			adjust: func(p *substraitpb.Plan) {
+				agg := aggregateInput(p)
+				agg.Groupings[0] = &substraitpb.AggregateRel_Grouping{GroupingExpressions: agg.GroupingExpressions}
+				agg.GroupingExpressions = nil
+			},
+			names:    []string{"id", "n"},
+			expected: "SELECT `id` AS `id`, COUNT(*) AS `n` FROM `t` GROUP BY `id`",
+		},
+		{
+			// Filtered out rows are NULL, which the functions ignore
+			name: "measure_filters_and_distinct",
+			build: func(f filterBuilders) (plan.Rel, error) {
+				gt := f.fn(urnComparison, "gt", f.col(2), lit(1.5))
+				distinct := f.measure(urnAggregateGeneric, "count:any", gt, f.col(0))
+				fn, err := expr.NewAggregateFunc(f.b.GetExprBuilder().Reg, distinct.Measure().ID(), nil,
+					types.AggInvocationDistinct, types.AggPhaseInitialToResult, nil, f.col(0))
+				require.NoError(f.t, err)
+				return f.b.AggregateColumns(f.scan, []plan.AggRelMeasure{
+					f.measure(urnAggregateGeneric, "count", gt),
+					f.b.Measure(fn, gt),
+					f.measure(urnArithmetic, "sum0", gt, f.col(0)),
+				})
+			},
+			names: []string{"a", "b", "c"},
+			expected: "SELECT COUNT(CASE WHEN (`weird``col` > 1.5e+00) THEN 1 END) AS `a`, " +
+				"COUNT(DISTINCT CASE WHEN (`weird``col` > 1.5e+00) THEN `id` END) AS `b`, " +
+				"COALESCE(SUM(CASE WHEN (`weird``col` > 1.5e+00) THEN `id` END), 0) AS `c` FROM `t`",
+		},
+		{
+			name: "bool_and_bool_or",
+			build: func(f filterBuilders) (plan.Rel, error) {
+				gt := f.fn(urnComparison, "gt", f.col(0), lit(int64(5)))
+				return f.b.AggregateColumns(f.scan, []plan.AggRelMeasure{
+					f.measure(urnBoolean, "bool_and", nil, gt),
+					f.measure(urnBoolean, "bool_or", nil, gt),
+				})
+			},
+			names:    []string{"a", "o"},
+			expected: "SELECT MIN((`id` > 5)) AS `a`, MAX((`id` > 5)) AS `o` FROM `t`",
+		},
+		{
+			// The filter applies before grouping
+			name: "over_filter",
+			build: func(f filterBuilders) (plan.Rel, error) {
+				filter, err := f.b.Filter(f.scan, f.fn(urnComparison, "gt", f.col(0), lit(int64(5))))
+				if err != nil {
+					return nil, err
+				}
+				return f.b.AggregateColumns(filter, []plan.AggRelMeasure{countStar(f)}, 2)
+			},
+			names:    []string{"w", "n"},
+			expected: "SELECT `weird``col` AS `w`, COUNT(*) AS `n` FROM `t` WHERE (`id` > 5) GROUP BY `weird``col`",
+		},
+		{
+			// The input's order doesn't change the groups
+			name: "over_sort",
+			build: func(f filterBuilders) (plan.Rel, error) {
+				sort, err := f.b.Sort(f.scan, expr.SortField{Expr: f.col(2), Kind: types.SortAscNullsFirst})
+				if err != nil {
+					return nil, err
+				}
+				return f.b.AggregateColumns(sort, []plan.AggRelMeasure{countStar(f)}, 0)
+			},
+			names:    []string{"id", "n"},
+			expected: "SELECT `id` AS `id`, COUNT(*) AS `n` FROM `t` GROUP BY `id`",
+		},
+		{
+			name: "over_fetch",
+			build: func(f filterBuilders) (plan.Rel, error) {
+				fetch, err := f.b.Fetch(f.scan, 0, 10)
+				if err != nil {
+					return nil, err
+				}
+				return f.b.AggregateColumns(fetch, []plan.AggRelMeasure{countStar(f)})
+			},
+			names:    []string{"n"},
+			expected: "SELECT COUNT(*) AS `n` FROM (SELECT `id` AS `c0`, `name` AS `c1`, `weird``col` AS `c2` FROM `t` LIMIT 10) AS `sub`",
+		},
+		{
+			// A filter on aggregates, like HAVING, reads them from a subquery
+			name: "filter_over_aggregate",
+			build: func(f filterBuilders) (plan.Rel, error) {
+				agg, err := f.b.AggregateColumns(f.scan, []plan.AggRelMeasure{countStar(f)}, 0)
+				if err != nil {
+					return nil, err
+				}
+				n, err := f.b.RootFieldRef(agg, 1)
+				if err != nil {
+					return nil, err
+				}
+				return f.b.Filter(agg, f.fn(urnComparison, "gt", n, lit(int64(1))))
+			},
+			names:    []string{"id", "n"},
+			expected: "SELECT `c0` AS `id`, `c1` AS `n` FROM (SELECT `id` AS `c0`, COUNT(*) AS `c1` FROM `t` GROUP BY `id`) AS `sub` WHERE (`c1` > 1)",
+		},
+		{
+			name: "sort_and_fetch_over_aggregate",
+			build: func(f filterBuilders) (plan.Rel, error) {
+				agg, err := f.b.AggregateColumns(f.scan, []plan.AggRelMeasure{countStar(f)}, 0)
+				if err != nil {
+					return nil, err
+				}
+				fetch, err := f.b.Fetch(agg, 0, 3)
+				if err != nil {
+					return nil, err
+				}
+				n, err := f.b.RootFieldRef(fetch, 1)
+				if err != nil {
+					return nil, err
+				}
+				return f.b.Sort(fetch, expr.SortField{Expr: n, Kind: types.SortDescNullsLast})
+			},
+			names: []string{"id", "n"},
+			expected: "SELECT `c0` AS `id`, `c1` AS `n` FROM (SELECT `id` AS `c0`, COUNT(*) AS `c1` FROM `t` GROUP BY `id` LIMIT 3) AS `sub` " +
+				"ORDER BY `sub`.`c1` DESC",
+		},
+		{
+			name: "project_over_aggregate",
+			build: func(f filterBuilders) (plan.Rel, error) {
+				agg, err := f.b.AggregateColumns(f.scan, []plan.AggRelMeasure{countStar(f)}, 0)
+				if err != nil {
+					return nil, err
+				}
+				n, err := f.b.RootFieldRef(agg, 1)
+				if err != nil {
+					return nil, err
+				}
+				p, err := f.b.Project(agg, f.fn(urnComparison, "gt", n, lit(int64(1))))
+				if err != nil {
+					return nil, err
+				}
+				return p.Remap(0, 2)
+			},
+			names:    []string{"id", "many"},
+			expected: "SELECT `c0` AS `id`, (`c1` > 1) AS `many` FROM (SELECT `id` AS `c0`, COUNT(*) AS `c1` FROM `t` GROUP BY `id`) AS `sub`",
+		},
+		{
+			name: "emit",
+			build: func(f filterBuilders) (plan.Rel, error) {
+				agg, err := f.b.AggregateColumns(f.scan, []plan.AggRelMeasure{countStar(f)}, 0)
+				if err != nil {
+					return nil, err
+				}
+				return agg.Remap(1, 0)
+			},
+			names:    []string{"n", "id"},
+			expected: "SELECT COUNT(*) AS `n`, `id` AS `id` FROM `t` GROUP BY `id`",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := fetchPlan(t, tc.build, tc.names...)
+			if tc.adjust != nil {
+				tc.adjust(p)
+			}
+			query, err := planToSQL(p)
+			require.NoError(t, err)
+			assert.Equal(t, tc.expected, query)
+		})
+	}
+}
+
+func TestSubstraitAggregateErrors(t *testing.T) {
+	countByID := func(f filterBuilders) (plan.Rel, error) {
+		return f.b.AggregateColumns(f.scan, []plan.AggRelMeasure{f.measure(urnAggregateGeneric, "count", nil)}, 0)
+	}
+	sumByID := func(f filterBuilders) (plan.Rel, error) {
+		return f.b.AggregateColumns(f.scan, []plan.AggRelMeasure{f.measure(urnArithmetic, "sum", nil, f.col(2))}, 0)
+	}
+	measure := func(p *substraitpb.Plan) *substraitpb.AggregateFunction {
+		return aggregateInput(p).Measures[0].Measure
+	}
+	for _, tc := range []struct {
+		name        string
+		build       func(f filterBuilders) (plan.Rel, error)
+		adjust      func(p *substraitpb.Plan)
+		names       []string
+		unsupported bool
+	}{
+		{
+			name: "grouping_sets",
+			build: func(f filterBuilders) (plan.Rel, error) {
+				return f.b.AggregateExprs(f.scan, []plan.AggRelMeasure{f.measure(urnAggregateGeneric, "count", nil)},
+					[]expr.Expression{f.col(0)}, []expr.Expression{})
+			},
+			unsupported: true,
+		},
+		{
+			name:  "no_groupings_or_measures",
+			build: countByID,
+			adjust: func(p *substraitpb.Plan) {
+				agg := aggregateInput(p)
+				agg.Groupings, agg.GroupingExpressions, agg.Measures = nil, nil, nil
+			},
+		},
+		{
+			// An empty grouping set without measures has no columns
+			name:  "no_columns",
+			build: countByID,
+			adjust: func(p *substraitpb.Plan) {
+				agg := aggregateInput(p)
+				agg.Groupings[0].ExpressionReferences, agg.GroupingExpressions, agg.Measures = nil, nil, nil
+			},
+		},
+		{
+			name:   "grouping_expressions_without_grouping_sets",
+			build:  countByID,
+			adjust: func(p *substraitpb.Plan) { aggregateInput(p).Groupings = nil },
+		},
+		{
+			name:   "unreferenced_grouping_expression",
+			build:  countByID,
+			adjust: func(p *substraitpb.Plan) { aggregateInput(p).Groupings[0].ExpressionReferences = nil },
+		},
+		{
+			name:   "grouping_reference_out_of_range",
+			build:  countByID,
+			adjust: func(p *substraitpb.Plan) { aggregateInput(p).Groupings[0].ExpressionReferences = []uint32{0, 1} },
+		},
+		{
+			name:  "grouping_expressions_and_references",
+			build: countByID,
+			adjust: func(p *substraitpb.Plan) {
+				agg := aggregateInput(p)
+				agg.Groupings[0].GroupingExpressions = agg.GroupingExpressions
+			},
+		},
+		{
+			// Strings are grouped by collation
+			name: "group_by_string",
+			build: func(f filterBuilders) (plan.Rel, error) {
+				return f.b.AggregateColumns(f.scan, []plan.AggRelMeasure{f.measure(urnAggregateGeneric, "count", nil)}, 1)
+			},
+			unsupported: true,
+		},
+		{
+			name:  "options",
+			build: sumByID,
+			adjust: func(p *substraitpb.Plan) {
+				measure(p).Options = []*substraitpb.FunctionOption{{Name: "overflow", Preference: []string{"ERROR"}}}
+			},
+			unsupported: true,
+		},
+		{
+			name:  "sorts",
+			build: sumByID,
+			adjust: func(p *substraitpb.Plan) {
+				measure(p).Sorts = []*substraitpb.SortField{{Expr: measure(p).Arguments[0].GetValue()}}
+			},
+			unsupported: true,
+		},
+		{
+			name:  "intermediate_phase",
+			build: sumByID,
+			adjust: func(p *substraitpb.Plan) {
+				measure(p).Phase = substraitpb.AggregationPhase_AGGREGATION_PHASE_INITIAL_TO_INTERMEDIATE
+			},
+			unsupported: true,
+		},
+		{
+			name:   "no_output_type",
+			build:  sumByID,
+			adjust: func(p *substraitpb.Plan) { measure(p).OutputType = nil },
+		},
+		{
+			name:   "no_function",
+			build:  sumByID,
+			adjust: func(p *substraitpb.Plan) { aggregateInput(p).Measures[0].Measure = nil },
+		},
+		{
+			name:   "undeclared_function",
+			build:  sumByID,
+			adjust: func(p *substraitpb.Plan) { measure(p).FunctionReference = 99 },
+		},
+		{
+			name:  "wrong_argument_count",
+			build: sumByID,
+			adjust: func(p *substraitpb.Plan) {
+				measure(p).Arguments = append(measure(p).Arguments, measure(p).Arguments[0])
+			},
+		},
+		{
+			// MySQL's average of integers has a different scale
+			name: "avg_of_integers",
+			build: func(f filterBuilders) (plan.Rel, error) {
+				return f.b.AggregateColumns(f.scan, []plan.AggRelMeasure{f.measure(urnArithmetic, "avg", nil, f.col(0))})
+			},
+			names:       []string{"a"},
+			unsupported: true,
+		},
+		{
+			name: "unsupported_function",
+			build: func(f filterBuilders) (plan.Rel, error) {
+				return f.b.AggregateColumns(f.scan, []plan.AggRelMeasure{f.measure(urnArithmetic, "std_dev", nil, f.col(2))})
+			},
+			names:       []string{"s"},
+			unsupported: true,
+		},
+		{
+			// Strings are compared by collation
+			name: "distinct_string",
+			build: func(f filterBuilders) (plan.Rel, error) {
+				return f.b.AggregateColumns(f.scan, []plan.AggRelMeasure{f.measure(urnAggregateGeneric, "count:any", nil, f.col(1))})
+			},
+			adjust: func(p *substraitpb.Plan) {
+				measure(p).Invocation = substraitpb.AggregateFunction_AGGREGATION_INVOCATION_DISTINCT
+			},
+			names:       []string{"n"},
+			unsupported: true,
+		},
+		{
+			name:  "distinct_count_star",
+			build: countByID,
+			adjust: func(p *substraitpb.Plan) {
+				measure(p).Invocation = substraitpb.AggregateFunction_AGGREGATION_INVOCATION_DISTINCT
+			},
+		},
+		{
+			name:  "measure_filter_not_boolean",
+			build: countByID,
+			adjust: func(p *substraitpb.Plan) {
+				aggregateInput(p).Measures[0].Filter = expr.NewPrimitiveLiteral(int64(1), false).ToProto()
+			},
+		},
+		{
+			name:  "unsupported_argument",
+			build: sumByID,
+			adjust: func(p *substraitpb.Plan) {
+				measure(p).Arguments[0] = &substraitpb.FunctionArgument{ArgType: &substraitpb.FunctionArgument_Value{Value: &substraitpb.Expression{}}}
+			},
+			unsupported: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			names := tc.names
+			if names == nil {
+				names = []string{"id", "n"}
+			}
+			p := fetchPlan(t, tc.build, names...)
+			if tc.adjust != nil {
+				tc.adjust(p)
+			}
 			_, err := planToSQL(p)
 			require.Error(t, err)
 			if tc.unsupported {

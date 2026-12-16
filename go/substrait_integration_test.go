@@ -20,6 +20,7 @@ import (
 	"math"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/apache/arrow-adbc/go/adbc"
@@ -1322,24 +1323,27 @@ func (s *MySQLTestSuite) TestSubstraitZeroDate() {
 // TODO: use substrait-go's dialect support (functions.LoadDialect) instead
 // once we can upgrade to a version that reads the dialect format defined in
 // the Substrait specification. v8 only reads an older, incompatible format.
+type substraitDialectFunction struct {
+	Source         string   `yaml:"source"`
+	Name           string   `yaml:"name"`
+	SupportedImpls []string `yaml:"supported_impls"`
+}
+
 func substraitDialectFunctions() (map[substraitext.ID]bool, error) {
 	data, err := os.ReadFile("substrait_dialect.yaml")
 	if err != nil {
 		return nil, err
 	}
 	var dialect struct {
-		Dependencies             map[string]string `yaml:"dependencies"`
-		SupportedScalarFunctions []struct {
-			Source         string   `yaml:"source"`
-			Name           string   `yaml:"name"`
-			SupportedImpls []string `yaml:"supported_impls"`
-		} `yaml:"supported_scalar_functions"`
+		Dependencies                map[string]string          `yaml:"dependencies"`
+		SupportedScalarFunctions    []substraitDialectFunction `yaml:"supported_scalar_functions"`
+		SupportedAggregateFunctions []substraitDialectFunction `yaml:"supported_aggregate_functions"`
 	}
 	if err := yaml.Unmarshal(data, &dialect); err != nil {
 		return nil, err
 	}
 	functions := map[substraitext.ID]bool{}
-	for _, fn := range dialect.SupportedScalarFunctions {
+	for _, fn := range slices.Concat(dialect.SupportedScalarFunctions, dialect.SupportedAggregateFunctions) {
 		urn, ok := dialect.Dependencies[fn.Source]
 		if !ok {
 			return nil, fmt.Errorf("function %s uses undeclared dependency %q", fn.Name, fn.Source)
@@ -1368,16 +1372,40 @@ var substraitCaseExceptions = []substraitCaseException{
 		reason: "MySQL has no infinity or NaN literals",
 		match: func(tc *parser.TestCase) bool {
 			// The expected result is a literal in the generated query too
-			return slices.ContainsFunc(append([]*parser.CaseLiteral{tc.Result}, tc.Args...), func(arg *parser.CaseLiteral) bool {
-				switch v := arg.Value.(type) {
-				case *expr.PrimitiveLiteral[float32]:
-					return math.IsInf(float64(v.Value), 0) || math.IsNaN(float64(v.Value))
-				case *expr.PrimitiveLiteral[float64]:
-					return math.IsInf(v.Value, 0) || math.IsNaN(v.Value)
-				}
+			return tc.FuncType == parser.ScalarFuncType &&
+				slices.ContainsFunc(append([]*parser.CaseLiteral{tc.Result}, tc.Args...), func(arg *parser.CaseLiteral) bool {
+					return isNonFinite(arg.Value)
+				})
+		},
+	},
+	{
+		reason: "MySQL can't store infinity or NaN",
+		match: func(tc *parser.TestCase) bool {
+			if tc.FuncType != parser.AggregateFuncType {
 				return false
+			}
+			columns, err := tc.GetAggregateColumnsData()
+			if err != nil {
+				return false
+			}
+			return isNonFinite(tc.Result.Value) || slices.ContainsFunc(columns, func(column []expr.Literal) bool {
+				return slices.ContainsFunc(column, func(lit expr.Literal) bool { return isNonFinite(lit) })
 			})
 		},
+		skip: true,
+	},
+	{
+		// Can't be compared with the result, since the types differ
+		reason: "the test case expects a sum of decimals with a different scale",
+		match: func(tc *parser.TestCase) bool {
+			if tc.FuncType != parser.AggregateFuncType || tc.FuncName != "sum" || len(tc.AggregateArgs) != 1 {
+				return false
+			}
+			arg, ok := tc.GetArgTypes()[0].(*types.DecimalType)
+			result, ok2 := tc.Result.Type.(*types.DecimalType)
+			return ok && ok2 && arg.Scale != result.Scale
+		},
+		skip: true,
 	},
 	{
 		// Can't be compared with the expected result, since the types differ
@@ -1389,14 +1417,27 @@ var substraitCaseExceptions = []substraitCaseException{
 	},
 }
 
+func isNonFinite(lit any) bool {
+	switch v := lit.(type) {
+	case *expr.PrimitiveLiteral[float32]:
+		return math.IsInf(float64(v.Value), 0) || math.IsNaN(float64(v.Value))
+	case *expr.PrimitiveLiteral[float64]:
+		return math.IsInf(v.Value, 0) || math.IsNaN(v.Value)
+	}
+	return false
+}
+
 // TestSubstraitFunctionCases runs the comparison and boolean function test
-// cases from the Substrait specification as filters over a one-row table:
-// each case f(args) = result becomes the condition
-// is_not_distinct_from(f(args), result), so the row is returned exactly when
-// the function gives the expected result, including NULL. Cases whose function implementation is listed in substrait_dialect.yaml
-// must give the expected result, and all others must be rejected as
-// unsupported, unless an entry in substraitCaseExceptions says otherwise.
-// This also keeps the dialect in sync with the translator.
+// cases, and all aggregate function test cases, from the Substrait
+// specification. A scalar case f(args) = result becomes the condition
+// is_not_distinct_from(f(args), result) in a filter over a one-row table, so
+// the row is returned exactly when the function gives the expected result,
+// including NULL. An aggregate case's values are loaded into a table, and the
+// condition filters the aggregate's single row in the same way. Cases whose
+// function implementation is listed in substrait_dialect.yaml must give the
+// expected result, and all others must be rejected as unsupported, unless an
+// entry in substraitCaseExceptions says otherwise. This also keeps the
+// dialect in sync with the translator.
 func (s *MySQLTestSuite) TestSubstraitFunctionCases() {
 	for _, query := range []string{
 		"DROP TABLE IF EXISTS substrait_one",
@@ -1429,18 +1470,31 @@ func (s *MySQLTestSuite) TestSubstraitFunctionCases() {
 	passed := map[substraitext.ID]int{}
 	refused := map[substraitext.ID]int{}
 	exceptionMatches := make([]int, len(substraitCaseExceptions))
+	var paths []string
 	for _, dir := range []string{"tests/cases/comparison", "tests/cases/boolean"} {
 		entries, err := fs.ReadDir(testsFS, dir)
 		s.Require().NoError(err)
 		for _, entry := range entries {
-			path := dir + "/" + entry.Name()
+			paths = append(paths, dir+"/"+entry.Name())
+		}
+	}
+	// The other aggregate test files use enum arguments, which substrait-go
+	// can't parse
+	paths = append(paths,
+		"tests/cases/aggregate_generic/count.test",
+		"tests/cases/aggregate_approx/approx_count_distinct.test",
+		"tests/cases/arithmetic/sum.test",
+		"tests/cases/arithmetic/min.test",
+		"tests/cases/arithmetic/max.test",
+		"tests/cases/arithmetic_decimal/sum_decimal.test",
+		"tests/cases/arithmetic_decimal/min_decimal.test",
+		"tests/cases/arithmetic_decimal/max_decimal.test",
+	)
+	for _, path := range paths {
+		{
 			file, err := parser.ParseTestCaseFileFromFS(testsFS, path)
 			s.Require().NoError(err, path)
 			for _, tc := range file.TestCases {
-				if tc.FuncType != parser.ScalarFuncType {
-					s.Run(tc.String(), func() { s.T().Skip("aggregate functions are not supported yet") })
-					continue
-				}
 				var exception *substraitCaseException
 				for i := range substraitCaseExceptions {
 					if substraitCaseExceptions[i].match(tc) {
@@ -1450,6 +1504,23 @@ func (s *MySQLTestSuite) TestSubstraitFunctionCases() {
 					}
 				}
 
+				if tc.FuncType == parser.AggregateFuncType {
+					s.Run(tc.String(), func() {
+						if exception != nil && exception.skip {
+							s.T().Skip(exception.reason)
+						}
+						id, ok := s.runAggregateCase(tc, funcRegistry, dialect, exception)
+						switch {
+						case ok:
+							passed[id]++
+						case len(tc.Options) == 0:
+							// Options are never supported, so only count
+							// other refusals
+							refused[id]++
+						}
+					})
+					continue
+				}
 				s.Run(tc.String(), func() {
 					if exception != nil && exception.skip {
 						s.T().Skip(exception.reason)
@@ -1531,4 +1602,118 @@ func (s *MySQLTestSuite) TestSubstraitFunctionCases() {
 	}
 	s.T().Logf("Substrait function cases passed: %v", passed)
 	s.T().Logf("Substrait function cases refused: %v", refused)
+}
+
+// runAggregateCase runs an aggregate function test case from the Substrait
+// specification, and reports whether it passed or was refused.
+func (s *MySQLTestSuite) runAggregateCase(tc *parser.TestCase, funcRegistry functions.FunctionRegistry, dialect map[substraitext.ID]bool, exception *substraitCaseException) (substraitext.ID, bool) {
+	columns, err := tc.GetAggregateColumnsData()
+	s.Require().NoError(err)
+	columnTypes := tc.GetArgTypes()
+	names := make([]string, len(columnTypes))
+	definitions := make([]string, len(columnTypes))
+	for i, typ := range columnTypes {
+		names[i] = fmt.Sprintf("c%d", i)
+		var sqlType string
+		switch typ := typ.(type) {
+		case *types.BooleanType:
+			sqlType = "BOOLEAN"
+		case *types.Int8Type:
+			sqlType = "TINYINT"
+		case *types.Int16Type:
+			sqlType = "SMALLINT"
+		case *types.Int32Type:
+			sqlType = "INT"
+		case *types.Int64Type:
+			sqlType = "BIGINT"
+		case *types.Float32Type:
+			sqlType = "FLOAT"
+		case *types.Float64Type:
+			sqlType = "DOUBLE"
+		case *types.DecimalType:
+			sqlType = fmt.Sprintf("DECIMAL(%d, %d)", typ.Precision, typ.Scale)
+		default:
+			s.Failf("unsupported column type", "%s", typ)
+		}
+		definitions[i] = names[i] + " " + sqlType
+	}
+	queries := []string{
+		"DROP TABLE IF EXISTS substrait_aggregate_case",
+		"CREATE TABLE substrait_aggregate_case (" + strings.Join(definitions, ", ") + ")",
+	}
+	for row := range columns[0] {
+		values := make([]string, len(columns))
+		for i, column := range columns {
+			switch v := column[row].(type) {
+			case *expr.NullLiteral:
+				values[i] = "NULL"
+			case interface{ ValueString() string }:
+				values[i] = v.ValueString()
+			default:
+				s.Failf("unsupported value", "%s", v)
+			}
+		}
+		queries = append(queries, "INSERT INTO substrait_aggregate_case VALUES ("+strings.Join(values, ", ")+")")
+	}
+	for _, query := range queries {
+		s.Require().NoError(s.stmt.SetSqlQuery(s.ctx, query))
+		_, err := s.stmt.ExecuteUpdate(s.ctx)
+		s.Require().NoError(err, query)
+	}
+
+	b := plan.NewBuilderDefault()
+	nullable := make([]types.Type, len(columnTypes))
+	for i, typ := range columnTypes {
+		nullable[i] = typ.WithNullability(types.NullabilityNullable)
+	}
+	scan := b.NamedScan([]string{"substrait_aggregate_case"}, types.NamedStruct{
+		Names:  names,
+		Struct: types.StructType{Nullability: types.NullabilityRequired, Types: nullable},
+	})
+	reg := b.GetExprBuilder().Reg
+	fn, err := tc.GetAggregateFunctionInvocation(&reg, funcRegistry)
+	s.Require().NoError(err)
+	// Function options aren't supported, and a dialect lists the ones it
+	// requires
+	inDialect := dialect[fn.ID()] && len(tc.Options) == 0
+
+	// The count makes a row for substraitIDs to read
+	count, err := b.AggregateFn(substraitext.SubstraitDefaultURNPrefix+"functions_aggregate_generic", "count", nil)
+	s.Require().NoError(err)
+	agg, err := b.AggregateColumns(scan, []plan.AggRelMeasure{b.Measure(fn, nil), b.Measure(count, nil)})
+	s.Require().NoError(err)
+	// Cases expecting an error have no result to compare with
+	expectError := tc.Result.SubstraitError != nil
+	var output plan.Rel = agg
+	if !expectError {
+		result, err := b.RootFieldRef(agg, 0)
+		s.Require().NoError(err)
+		cond, err := b.ScalarFn(substraitext.SubstraitDefaultURNPrefix+"functions_comparison", "is_not_distinct_from", nil, result, tc.Result.Value)
+		s.Require().NoError(err)
+		output, err = b.Filter(agg, cond)
+		s.Require().NoError(err)
+	}
+	output, err = output.Remap(1)
+	s.Require().NoError(err)
+	p, err := b.Plan(output, []string{"n"})
+	s.Require().NoError(err)
+
+	ids, err := s.substraitIDs(s.substraitPlan(p, nil))
+	if !inDialect || exception != nil {
+		reason := "not in substrait_dialect.yaml"
+		if exception != nil {
+			reason = exception.reason
+		}
+		var adbcErr adbc.Error
+		s.Require().ErrorAs(err, &adbcErr, "expected the case to be refused: %s", reason)
+		s.Require().Equal(adbc.StatusNotImplemented, adbcErr.Code, "%s", err)
+		return fn.ID(), false
+	}
+	if expectError {
+		s.Require().Error(err, "%s should fail", tc)
+		return fn.ID(), true
+	}
+	s.Require().NoError(err, "%s is in substrait_dialect.yaml", fn.ID())
+	s.Equal([]int64{int64(len(columns[0]))}, ids, "result differs from %s", tc.Result)
+	return fn.ID(), true
 }
