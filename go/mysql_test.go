@@ -1048,6 +1048,145 @@ func (s *MySQLTestSuite) TestZeroDatetimeBehaviorQuery() {
 	s.NoError(rdr.Err())
 }
 
+// TestTinyInt1Type checks that mysql.query.tinyint1_type decides how
+// TINYINT(1) columns are read, overriding the client's tinyInt1IsBool
+// parameter in the URI, and that GetTableSchema reports the same types as
+// query results.
+func TestTinyInt1Type(t *testing.T) {
+	dsn := os.Getenv("MYSQL_DSN")
+	if dsn == "" {
+		t.Skip("Set MYSQL_DSN environment variable")
+	}
+	ctx := context.Background()
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	t.Cleanup(func() { mem.AssertSize(t, 0) })
+	drv := mysql.NewDriver(mem)
+
+	open := func(t *testing.T, param, option string) (adbc.DatabaseWithContext, adbc.ConnectionWithContext) {
+		uri := dsn
+		if param != "" {
+			if strings.Contains(uri, "?") {
+				uri += "&" + param
+			} else {
+				uri += "?" + param
+			}
+		}
+		opts := map[string]string{
+			adbc.OptionKeyURI: uri,
+		}
+		if option != "" {
+			opts[mysql.OptionKeyTinyInt1Type] = option
+		}
+		db, err := drv.NewDatabaseWithContext(ctx, opts)
+		require.NoError(t, err)
+		cnxn, err := db.Open(ctx)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			assert.NoError(t, cnxn.Close(ctx))
+			assert.NoError(t, db.Close(ctx))
+		})
+		return db, cnxn
+	}
+	query := func(t *testing.T, cnxn adbc.ConnectionWithContext, q string) arrow.RecordBatch {
+		stmt, err := cnxn.NewStatement(ctx)
+		require.NoError(t, err)
+		defer func() { assert.NoError(t, stmt.Close(ctx)) }()
+		require.NoError(t, stmt.SetSqlQuery(ctx, q))
+		rdr, _, err := stmt.ExecuteQuery(ctx)
+		require.NoError(t, err)
+		defer rdr.Release()
+		require.True(t, rdr.Next())
+		rec := rdr.RecordBatch()
+		rec.Retain()
+		require.False(t, rdr.Next())
+		require.NoError(t, rdr.Err())
+		return rec
+	}
+	exec := func(t *testing.T, cnxn adbc.ConnectionWithContext, q string) {
+		stmt, err := cnxn.NewStatement(ctx)
+		require.NoError(t, err)
+		defer func() { assert.NoError(t, stmt.Close(ctx)) }()
+		require.NoError(t, stmt.SetSqlQuery(ctx, q))
+		_, err = stmt.ExecuteUpdate(ctx)
+		require.NoError(t, err)
+	}
+
+	const table = "adbc_tinyint1_is_bool"
+	_, setup := open(t, "", "")
+	exec(t, setup, "DROP TABLE IF EXISTS "+table)
+	exec(t, setup, "CREATE TABLE "+table+" (id INT, b BOOL, t1 TINYINT(1), t TINYINT, u TINYINT(1) UNSIGNED)")
+	t.Cleanup(func() { exec(t, setup, "DROP TABLE IF EXISTS "+table) })
+	exec(t, setup, "INSERT INTO "+table+" VALUES (1, 1, 5, 5, 5), (2, 0, 0, 0, 0), (3, NULL, NULL, NULL, NULL)")
+
+	boolType, i8, u8 := arrow.FixedWidthTypes.Boolean, arrow.PrimitiveTypes.Int8, arrow.PrimitiveTypes.Uint8
+	ints := []arrow.DataType{i8, i8, i8, u8}
+	bools := []arrow.DataType{boolType, boolType, i8, u8}
+	for _, tc := range []struct {
+		name     string
+		param    string
+		option   string
+		expected []arrow.DataType
+	}{
+		{"default", "", "", ints},
+		{"int8", "", mysql.OptionValueTinyInt1TypeInt8, ints},
+		{"bool", "", mysql.OptionValueTinyInt1TypeBool, bools},
+		// The option overrides the URI, including its default
+		{"uri_true", "tinyInt1IsBool=true", "", ints},
+		{"uri_true_option_int8", "tinyInt1IsBool=true", mysql.OptionValueTinyInt1TypeInt8, ints},
+		{"uri_false_option_bool", "tinyInt1IsBool=false", mysql.OptionValueTinyInt1TypeBool, bools},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, cnxn := open(t, tc.param, tc.option)
+			value, err := db.(adbc.GetSetOptionsWithContext).GetOption(ctx, mysql.OptionKeyTinyInt1Type)
+			require.NoError(t, err)
+			if tc.expected[0] == boolType {
+				assert.Equal(t, mysql.OptionValueTinyInt1TypeBool, value)
+			} else {
+				assert.Equal(t, mysql.OptionValueTinyInt1TypeInt8, value)
+			}
+			schema, err := cnxn.GetTableSchema(ctx, nil, nil, table)
+			require.NoError(t, err)
+			rec := query(t, cnxn, "SELECT b, t1, t, u FROM "+table+" ORDER BY id")
+			defer rec.Release()
+
+			for i, expected := range tc.expected {
+				name := rec.Schema().Field(i).Name
+				assert.Truef(t, arrow.TypeEqual(expected, rec.Schema().Field(i).Type), "query %s: expected %s, got %s", name, expected, rec.Schema().Field(i).Type)
+				assert.Truef(t, arrow.TypeEqual(expected, schema.Field(i+1).Type), "GetTableSchema %s: expected %s, got %s", name, expected, schema.Field(i+1).Type)
+			}
+			if tc.expected[1] == boolType {
+				// Any non-zero value is true
+				for _, col := range []arrow.Array{rec.Column(0), rec.Column(1)} {
+					values := col.(*array.Boolean)
+					assert.True(t, values.Value(0))
+					assert.False(t, values.Value(1))
+					assert.True(t, values.IsNull(2))
+				}
+			}
+		})
+	}
+
+	t.Run("invalid", func(t *testing.T) {
+		_, err := drv.NewDatabaseWithContext(ctx, map[string]string{
+			adbc.OptionKeyURI:           dsn,
+			mysql.OptionKeyTinyInt1Type: "boolean",
+		})
+		require.ErrorContains(t, err, mysql.OptionKeyTinyInt1Type)
+	})
+
+	// The connection pool is configured when the database is created
+	t.Run("set_after_creation", func(t *testing.T) {
+		db, _ := open(t, "", mysql.OptionValueTinyInt1TypeBool)
+		assert.NoError(t, db.(adbc.GetSetOptionsWithContext).SetOption(ctx, mysql.OptionKeyTinyInt1Type, mysql.OptionValueTinyInt1TypeBool))
+		var adbcErr adbc.Error
+		require.ErrorAs(t, db.(adbc.GetSetOptionsWithContext).SetOption(ctx, mysql.OptionKeyTinyInt1Type, mysql.OptionValueTinyInt1TypeInt8), &adbcErr)
+		assert.Equal(t, adbc.StatusInvalidState, adbcErr.Code)
+		value, err := db.(adbc.GetSetOptionsWithContext).GetOption(ctx, mysql.OptionKeyTinyInt1Type)
+		require.NoError(t, err)
+		assert.Equal(t, mysql.OptionValueTinyInt1TypeBool, value)
+	})
+}
+
 func TestMySQLTypeTests(t *testing.T) {
 	dsn := os.Getenv("MYSQL_DSN")
 	if dsn == "" {

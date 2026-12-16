@@ -214,7 +214,10 @@ func (c *mysqlConnectionImpl) GetTableSchema(ctx context.Context, catalog *strin
 		dbTypeName := col.DataType
 		switch strings.ToUpper(col.DataType) {
 		case "TINYINT", "SMALLINT", "MEDIUMINT", "INT", "BIGINT":
-			if strings.Contains(strings.ToUpper(col.ColumnType), "UNSIGNED") {
+			if c.tinyInt1IsBool && strings.EqualFold(col.ColumnType, "tinyint(1)") {
+				// Match query results, where the client reports these as BOOLEAN
+				dbTypeName = "BOOLEAN"
+			} else if strings.Contains(strings.ToUpper(col.ColumnType), "UNSIGNED") {
 				dbTypeName = col.DataType + " UNSIGNED"
 			}
 		}

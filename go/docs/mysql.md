@@ -134,6 +134,15 @@ con = dbapi.connect(
 
 MySQL only has databases. The driver treats MySQL databases as catalogs and leaves schemas empty. To explicitly specify the database name when querying the catalog, bulk ingesting, or in other operations, pass it as the ADBC catalog.
 
+### Booleans
+
+MySQL stores `BOOLEAN` columns as `TINYINT(1)`, which are returned as `int8` by default. To return them as `bool`, set `mysql.query.tinyint1_type` to `bool` when creating the database. This applies to query results and `GetTableSchema`. The option always decides, so the Go MySQL driver's `tinyInt1IsBool` parameter is ignored in the URI.
+
+- Only signed `TINYINT(1)` columns are affected. `TINYINT(1) UNSIGNED` and other `TINYINT` columns are unchanged.
+- Any non-zero value is returned as `true`, so values other than 0 and 1 can't be read back.
+- Boolean expressions, such as `a > b`, still return integers, because the server reports them as integer types.
+- `GetObjects` still reports the column's type name as `tinyint`.
+
 ### Bulk Ingestion
 
 Bulk ingestion uses `LOAD DATA LOCAL INFILE` when the server enables
@@ -181,6 +190,11 @@ The column types and nullability in the `ReadRel`'s `base_schema` are not checke
   explicitly requires `local_infile` to be enabled and `NO_BACKSLASH_ESCAPES`
   to be disabled; it returns an error instead of falling back when these
   requirements are not met.
+
+`mysql.query.tinyint1_type`
+: **Values:** `int8`, `bool`. **Default:** `int8`.
+
+  The Arrow type of signed `TINYINT(1)` columns, which is how MySQL stores `BOOLEAN`, in query results and `GetTableSchema`. It can only be set when the database is created. See [Booleans](#booleans).
 
 `mysql.query.zero_datetime_behavior`
 : **Values:** `error`, `convert_to_null`. **Default:** `error`.

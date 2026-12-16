@@ -60,13 +60,25 @@ func (f *MySQLDBFactory) CreateDB(ctx context.Context, driverName string, opts m
 		return nil, err
 	}
 
-	var connector driver.Connector
+	cfg, err := mysql.ParseDSN(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse DSN: %w", err)
+	}
+	// The option always decides, overriding tinyInt1IsBool in the URI
+	tinyInt1IsBool, err := parseTinyInt1Type(opts[OptionKeyTinyInt1Type])
+	if err != nil {
+		return nil, err
+	}
+	if err := cfg.Apply(mysql.TinyInt1IsBool(tinyInt1IsBool)); err != nil {
+		return nil, err
+	}
 	// An empty token is an error, so it can't fall back to password authentication
 	if token, ok := opts[OptionKeyOIDCToken]; ok {
-		connector, err = connectorWithOIDCToken(dsn, token)
-	} else {
-		connector, err = (mysql.MySQLDriver{}).OpenConnector(dsn)
+		if err := applyOIDCToken(cfg, token); err != nil {
+			return nil, err
+		}
 	}
+	connector, err := mysql.NewConnector(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -75,30 +87,21 @@ func (f *MySQLDBFactory) CreateDB(ctx context.Context, driverName string, opts m
 	return db, nil
 }
 
-// connectorWithOIDCToken builds a connector that authenticates with an OpenID Connect
-// token. A DSN can't hold the token, so it's set on the parsed config.
-func connectorWithOIDCToken(dsn, token string) (driver.Connector, error) {
-	cfg, err := mysql.ParseDSN(dsn)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse DSN for OpenID Connect authentication: %w", err)
-	}
+// applyOIDCToken configures authentication with an OpenID Connect token. A
+// DSN can't hold the token, so it's set on the parsed config.
+func applyOIDCToken(cfg *mysql.Config, token string) error {
 	// The token is a bearer credential, so it must only be sent to a server
 	// whose identity has been verified.
 	if cfg.TLS == nil {
-		return nil, fmt.Errorf("%s requires TLS, set tls=true in the URI", OptionKeyOIDCToken)
+		return fmt.Errorf("%s requires TLS, set tls=true in the URI", OptionKeyOIDCToken)
 	}
 	if cfg.TLS.InsecureSkipVerify && cfg.TLS.VerifyConnection == nil && cfg.TLS.VerifyPeerCertificate == nil {
-		return nil, fmt.Errorf("%s requires TLS with server verification, tls=skip-verify and tls=preferred are not supported", OptionKeyOIDCToken)
+		return fmt.Errorf("%s requires TLS with server verification, tls=skip-verify and tls=preferred are not supported", OptionKeyOIDCToken)
 	}
 	if err := cfg.Apply(mysql.OIDCToken(token)); err != nil {
-		return nil, fmt.Errorf("invalid %s: %w", OptionKeyOIDCToken, err)
+		return fmt.Errorf("invalid %s: %w", OptionKeyOIDCToken, err)
 	}
-
-	connector, err := mysql.NewConnector(cfg)
-	if err != nil {
-		return nil, err
-	}
-	return connector, nil
+	return nil
 }
 
 // applyUTCSettings parses the DSN, forces client-side time parsing to UTC, and
