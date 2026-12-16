@@ -159,7 +159,7 @@ The driver accepts Substrait plans via `AdbcStatementSetSubstraitPlan` by transl
 
 In addition, the following restrictions apply, which a dialect can't express:
 
-- A plan is a `RelRoot` over any combination of `FilterRel`s, `FetchRel`s, `SortRel`s and `ProjectRel`s over a `ReadRel` over a `NamedTable`, whose name is either `[table]` (resolved against the current database) or `[database, table]`. The `ReadRel`'s projection must select at least one column, and only top-level columns. Its `best_effort_filter` is applied in full if all of it is supported, and ignored otherwise.
+- A plan is a `RelRoot` over any combination of `FilterRel`s, `FetchRel`s, `SortRel`s, `ProjectRel`s and `AggregateRel`s over a `ReadRel` over a `NamedTable`, whose name is either `[table]` (resolved against the current database) or `[database, table]`. The `ReadRel`'s projection must select at least one column, and only top-level columns. Its `best_effort_filter` is applied in full if all of it is supported, and ignored otherwise.
 - A `FetchRel`'s offset and count must be integer literals (or null).
 - Output column names must be unique, ignoring case.
 - Types can't have type variations.
@@ -167,8 +167,10 @@ In addition, the following restrictions apply, which a dialect can't express:
 - Comparisons, IN lists (`SingularOrList` and `MultiOrList`) and switch expressions are supported for booleans, integers, floating point numbers, decimals, dates and timestamps, and the values compared must have the same type, including decimal precision and scale and timestamp precision.
 - The results of an if or switch expression must all have the same type. Without an else, the expression is NULL when no branch is taken.
 - Sort keys must have one of the types supported in comparisons. Sorts can't use the `CLUSTERED` direction or a comparison function.
+- An `AggregateRel` can have at most one grouping set. Grouping keys, and the arguments of `DISTINCT` aggregates, must have one of the types supported in comparisons.
+- Aggregate functions can't have options or sorts, and must use the `INITIAL_TO_RESULT` phase. `avg` is only supported for floating point numbers, since MySQL averages integers and decimals with a different scale.
 
-Results are those of the generated SQL query, with the types MySQL reports for it, which may differ from the types in the plan. For example, a boolean expression comes back as an integer.
+Results are those of the generated SQL query, with the types MySQL reports for it, which may differ from the types in the plan. For example, a boolean expression comes back as an integer, and the sum of integers as a decimal.
 
 The column types and nullability in the `ReadRel`'s `base_schema` are not checked against the table, and filters and sorts rely on the declared types. They use the values stored in MySQL, which may differ from the declared types:
 

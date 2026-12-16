@@ -22,8 +22,12 @@
 
 name: "ADBC MySQL Driver"
 dependencies:
+  aggregate_generic: "extension:io.substrait:functions_aggregate_generic"
+  arithmetic: "extension:io.substrait:functions_arithmetic"
+  arithmetic_decimal: "extension:io.substrait:functions_arithmetic_decimal"
   boolean: "extension:io.substrait:functions_boolean"
   comparison: "extension:io.substrait:functions_comparison"
+  datetime: "extension:io.substrait:functions_datetime"
 supported_types:
 - "BOOL"
 - "I8"
@@ -47,6 +51,7 @@ supported_types:
 - type: "PRECISION_TIMESTAMP_TZ"
   max_precision: 6
 supported_relations:
+- "AGGREGATE"
 - "FETCH"
 - "FILTER"
 - "PROJECT"
@@ -143,5 +148,88 @@ supported_scalar_functions:
   - "bool_bool"
 - source: "boolean"
   name: "not"
+  supported_impls:
+  - "bool"
+supported_aggregate_functions:
+- source: "aggregate_generic"
+  name: "count"
+  supported_impls:
+  - ""
+  - "any"
+- source: "arithmetic"
+  name: "sum"
+  supported_impls:
+  - "i8"
+  - "i16"
+  - "i32"
+  - "i64"
+  - "fp32"
+  - "fp64"
+- source: "arithmetic"
+  name: "sum0"
+  supported_impls:
+  - "i8"
+  - "i16"
+  - "i32"
+  - "i64"
+  - "fp32"
+  - "fp64"
+- source: "arithmetic"
+  name: "avg"
+  supported_impls:
+  - "fp32"
+  - "fp64"
+- source: "arithmetic"
+  name: "min"
+  supported_impls:
+  - "i8"
+  - "i16"
+  - "i32"
+  - "i64"
+  - "fp32"
+  - "fp64"
+- source: "arithmetic"
+  name: "max"
+  supported_impls:
+  - "i8"
+  - "i16"
+  - "i32"
+  - "i64"
+  - "fp32"
+  - "fp64"
+- source: "arithmetic_decimal"
+  name: "sum"
+  supported_impls:
+  - "dec"
+- source: "arithmetic_decimal"
+  name: "sum0"
+  supported_impls:
+  - "dec"
+- source: "arithmetic_decimal"
+  name: "min"
+  supported_impls:
+  - "dec"
+- source: "arithmetic_decimal"
+  name: "max"
+  supported_impls:
+  - "dec"
+- source: "datetime"
+  name: "min"
+  supported_impls:
+  - "date"
+  - "pts"
+  - "ptstz"
+- source: "datetime"
+  name: "max"
+  supported_impls:
+  - "date"
+  - "pts"
+  - "ptstz"
+- source: "boolean"
+  name: "bool_and"
+  supported_impls:
+  - "bool"
+- source: "boolean"
+  name: "bool_or"
   supported_impls:
   - "bool"
