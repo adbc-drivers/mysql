@@ -25,10 +25,8 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 )
 
-// GetObjects implements adbc.Connection by running a single query on the
-// session connection (c.Conn) so that session-scoped objects like temporary
-// tables are visible in the results. (Though MySQL doesn't include temp
-// tables in INFORMATION_SCHEMA regardless.)
+// GetObjects implements adbc.Connection with one query on the session
+// connection. MySQL omits temporary tables from INFORMATION_SCHEMA.
 //
 // The query joins SCHEMATA, a synthetic schema subquery, TABLES, and COLUMNS.
 // Levels beyond the requested depth are disabled with AND 1=0 in the join
@@ -76,8 +74,18 @@ func (c *mysqlConnectionImpl) GetObjects(ctx context.Context, depth adbc.ObjectD
 		args = append(args, *dbSchema)
 	}
 
+	tableSource := "INFORMATION_SCHEMA.TABLES"
+	if c.vendor == OptionValueVendorMySQL {
+		// Apply Connector/J's system table classification before filtering.
+		tableSource = `(
+			SELECT TABLE_SCHEMA, TABLE_NAME,
+				CASE WHEN TABLE_TYPE = 'BASE TABLE' AND TABLE_SCHEMA IN ('mysql', 'performance_schema', 'sys')
+					THEN 'SYSTEM TABLE' ELSE TABLE_TYPE END AS TABLE_TYPE
+			FROM INFORMATION_SCHEMA.TABLES
+		)`
+	}
 	queryBuilder.WriteString(`
-		LEFT JOIN INFORMATION_SCHEMA.TABLES t
+		LEFT JOIN ` + tableSource + ` t
 			ON s.SCHEMA_NAME = t.TABLE_SCHEMA
 			AND sch.DB_SCHEMA_NAME IS NOT NULL`)
 
@@ -91,6 +99,10 @@ func (c *mysqlConnectionImpl) GetObjects(ctx context.Context, depth adbc.ObjectD
 		if len(tableType) > 0 {
 			queryBuilder.WriteString(` AND t.TABLE_TYPE IN (` + placeholders(len(tableType)) + `)`)
 			for _, tt := range tableType {
+				// Accept JDBC's TABLE filter while returning MySQL's native table type.
+				if c.vendor == OptionValueVendorMySQL && tt == "TABLE" {
+					tt = "BASE TABLE"
+				}
 				args = append(args, tt)
 			}
 		}
