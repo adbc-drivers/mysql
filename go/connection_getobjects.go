@@ -76,7 +76,7 @@ func (c *mysqlConnectionImpl) GetObjects(ctx context.Context, depth adbc.ObjectD
 
 	tableSource := "INFORMATION_SCHEMA.TABLES"
 	if c.vendor == OptionValueVendorMySQL {
-		// Apply Connector/J's system table classification before filtering.
+		// Apply the MySQL JDBC driver's system table classification before filtering.
 		tableSource = `(
 			SELECT TABLE_SCHEMA, TABLE_NAME,
 				CASE WHEN TABLE_TYPE = 'BASE TABLE' AND TABLE_SCHEMA IN ('mysql', 'performance_schema', 'sys')
