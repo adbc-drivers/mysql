@@ -141,16 +141,6 @@ MySQL only has databases. The driver treats MySQL databases as catalogs and leav
 It reports base tables in `mysql`, `performance_schema`, and `sys` as `SYSTEM TABLE`.
 Temporary tables are absent from `GetObjects` because [MySQL omits them from `INFORMATION_SCHEMA.TABLES`](https://dev.mysql.com/doc/refman/9.7/en/information-schema-tables-table.html).
 
-### Native Type Names
-
-Each Arrow field returned by `ExecuteQuery`, `ExecuteSchema`, and `GetTableSchema`
-includes the lowercase MySQL type name in `MYSQL:type`. For example, `VARCHAR(100)`,
-`INT UNSIGNED`, and `DECIMAL(10, 2)` report `varchar`, `int unsigned`, and `decimal`.
-Decimal precision and scale are available separately in `sql.precision` and `sql.scale`.
-
-Query results reflect the type reported by the MySQL protocol. For example, a
-`POINT` column reports `geometry` in query results and `point` in `GetTableSchema`.
-
 ### Booleans
 
 MySQL stores `BOOLEAN` columns as `TINYINT(1)`, which are returned as `int8` by default. To return them as `bool`, set `mysql.query.tinyint1_type` to `bool` when creating the database. This applies to query results and `GetTableSchema`. The option always decides, so the Go MySQL driver's `tinyInt1IsBool` parameter is ignored in the URI.
