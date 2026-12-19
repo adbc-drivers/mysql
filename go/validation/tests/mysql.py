@@ -34,6 +34,7 @@ class MySQLQuirks(model.DriverQuirks):
         get_objects_constraints_primary=False,
         get_objects_constraints_unique=False,
         get_objects_tabletypes_filter=True,
+        metadata_type_name=True,
         statement_bind=True,
         statement_bulk_ingest=True,
         statement_bulk_ingest_catalog=True,
@@ -78,18 +79,31 @@ class MySQLQuirks(model.DriverQuirks):
     )
 
     @property
+    def field_metadata_prefix(self) -> str:
+        return "MYSQL"
+
+    @property
     def queries_paths(self) -> tuple[Path]:
         return (Path(__file__).parent.parent / "queries/mysql",)
 
     @functools.cached_property
     def query_set(self) -> model.QuerySet:
         query_set = super().query_set
-        if self.name != "mysql":
-            return query_set
-
         queries = query_set.queries.copy()
         for name, query in query_set.queries.items():
-            if not isinstance(query.query, model.IngestQuery):
+            # Default MYSQL:type to the lowercase SQL label while preserving
+            # the original spelling for documentation.
+            tags = query.metadata().tags
+            if tags.field_type_name is None and tags.sql_type_name:
+                override = {"tags": {"field-type-name": tags.sql_type_name.lower()}}
+                query = model.Query(
+                    name=name,
+                    query=query.query,
+                    metadata_paths=[override, *(query.metadata_paths or [])],
+                )
+                queries[name] = query
+
+            if self.name != "mysql" or not isinstance(query.query, model.IngestQuery):
                 continue
             for method, label in [("load_data", "LOAD DATA"), ("insert", "INSERT")]:
                 variant_name = name if method == "load_data" else f"{name}:insert"

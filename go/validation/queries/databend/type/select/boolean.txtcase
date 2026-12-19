@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// part: metadata
+
+[tags]
+field-type-name = "smallint"
+
 // part: expected_schema
 
 {

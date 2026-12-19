@@ -16,6 +16,7 @@
 
 [tags]
 sql-type-name = "TIMESTAMP"
+field-type-name = "datetime"
 
 // part: query
 

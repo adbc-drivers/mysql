@@ -17,6 +17,9 @@
 [setup]
 drop = "test_uint32"
 
+[tags]
+sql-type-name = "INT UNSIGNED"
+
 // part: setup_query
 
 CREATE TABLE test_uint32 (

@@ -143,18 +143,26 @@ func normalizeUnsignedTypeName(typeName string) string {
 	return typeName
 }
 
-// ConvertRawColumnType implements TypeConverter with MySQL-specific enhancements
+// ConvertRawColumnType adds the native type name to query and table schemas.
 func (m *mySQLTypeConverter) ConvertRawColumnType(colType sqlwrapper.ColumnType) (arrow.DataType, bool, arrow.Metadata, error) {
 	typeName := strings.ToUpper(colType.DatabaseTypeName)
-	nullable := colType.Nullable
-
-	// Normalize "UNSIGNED X" to "X UNSIGNED" for the default type converter
-	// Only update DatabaseTypeName when reordering is needed, to preserve original casing in metadata
-	typeName = normalizeUnsignedTypeName(typeName)
-	if typeName != strings.ToUpper(colType.DatabaseTypeName) {
-		colType.DatabaseTypeName = typeName
+	// Preserve the original casing of sql.database_type_name unless reordering UNSIGNED.
+	if normalized := normalizeUnsignedTypeName(typeName); normalized != typeName {
+		typeName = normalized
+		colType.DatabaseTypeName = normalized
 	}
 
+	dt, nullable, metadata, err := m.convertColumnType(colType, typeName)
+	if err != nil {
+		return nil, false, arrow.Metadata{}, err
+	}
+	values := metadata.ToMap()
+	values["MYSQL:type"] = strings.ToLower(typeName)
+	return dt, nullable, arrow.MetadataFrom(values), nil
+}
+
+func (m *mySQLTypeConverter) convertColumnType(colType sqlwrapper.ColumnType, typeName string) (arrow.DataType, bool, arrow.Metadata, error) {
+	nullable := colType.Nullable
 	switch typeName {
 	case "BIT":
 		// Handle BIT type as binary data
