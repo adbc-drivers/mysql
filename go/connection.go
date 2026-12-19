@@ -247,14 +247,13 @@ func (c *mysqlConnectionImpl) GetTableSchema(ctx context.Context, catalog *strin
 	return arrow.NewSchema(fields, nil), nil
 }
 
-// ListTableTypes implements driverbase.TableTypeLister interface
+// ListTableTypes implements driverbase.TableTypeLister.
 func (c *mysqlConnectionImpl) ListTableTypes(ctx context.Context) ([]string, error) {
-	// MySQL supports these standard table types
-	return []string{
-		"BASE TABLE",  // Regular tables
-		"VIEW",        // Views
-		"SYSTEM VIEW", // System/information schema views
-	}, nil
+	if c.vendor == OptionValueVendorMySQL {
+		// Advertise the native BASE TABLE name. GetObjects also accepts TABLE as a filter.
+		return []string{"BASE TABLE", "LOCAL TEMPORARY", "SYSTEM TABLE", "SYSTEM VIEW", "VIEW"}, nil
+	}
+	return []string{"BASE TABLE", "VIEW", "SYSTEM VIEW"}, nil
 }
 
 // QuoteIdentifier implements BulkIngester

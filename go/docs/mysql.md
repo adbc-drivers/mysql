@@ -134,6 +134,13 @@ con = dbapi.connect(
 
 MySQL only has databases. The driver treats MySQL databases as catalogs and leaves schemas empty. To explicitly specify the database name when querying the catalog, bulk ingesting, or in other operations, pass it as the ADBC catalog.
 
+### Table Types
+
+`GetTableTypes` returns `BASE TABLE`, `LOCAL TEMPORARY`, `SYSTEM TABLE`, `SYSTEM VIEW`, and `VIEW` in that order.
+`GetObjects` accepts the JDBC filter `TABLE` as an alias for `BASE TABLE`. Both filters return `BASE TABLE` in the `table_type` field.
+It reports base tables in `mysql`, `performance_schema`, and `sys` as `SYSTEM TABLE`.
+Temporary tables are absent from `GetObjects` because [MySQL omits them from `INFORMATION_SCHEMA.TABLES`](https://dev.mysql.com/doc/refman/9.7/en/information-schema-tables-table.html).
+
 ### Booleans
 
 MySQL stores `BOOLEAN` columns as `TINYINT(1)`, which are returned as `int8` by default. To return them as `bool`, set `mysql.query.tinyint1_type` to `bool` when creating the database. This applies to query results and `GetTableSchema`. The option always decides, so the Go MySQL driver's `tinyInt1IsBool` parameter is ignored in the URI.
