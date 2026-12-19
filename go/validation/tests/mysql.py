@@ -53,7 +53,21 @@ class MySQLQuirks(model.DriverQuirks):
             "sql_schema_term": "",
             "sql_catalog_term": "database",
         },
-        supported_xdbc_fields=[],
+        supported_xdbc_fields=[
+            "xdbc_data_type",
+            "xdbc_type_name",
+            "xdbc_column_size",
+            "xdbc_decimal_digits",
+            "xdbc_num_prec_radix",
+            "xdbc_nullable",
+            "xdbc_column_def",
+            "xdbc_sql_data_type",
+            "xdbc_datetime_sub",
+            "xdbc_char_octet_length",
+            "xdbc_is_nullable",
+            "xdbc_is_autoincrement",
+            "xdbc_is_generatedcolumn",
+        ],
     )
     setup = model.DriverSetup(
         database={
@@ -168,6 +182,7 @@ class DatabendQuirks(MySQLQuirks):
         connection_get_table_schema=False,
         get_objects=False,
         get_objects_tabletypes_filter=False,
+        supported_xdbc_fields=[],
         statement_bind=False,
         statement_bulk_ingest=False,
         statement_bulk_ingest_catalog=False,
