@@ -17,6 +17,9 @@
 [setup]
 drop = "test_uint8"
 
+[tags]
+sql-type-name = "TINYINT UNSIGNED"
+
 // part: setup_query
 
 CREATE TABLE test_uint8 (

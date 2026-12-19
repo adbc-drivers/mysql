@@ -230,6 +230,9 @@ func (q *MySQLQuirks) SampleTableSchemaMetadata(tblName string, dt arrow.DataTyp
 		metadata["sql.database_type_name"] = "tinyint"
 	}
 
+	if typeName, ok := metadata["sql.database_type_name"]; ok {
+		metadata["MYSQL:type"] = typeName
+	}
 	return arrow.MetadataFrom(metadata)
 }
 
@@ -414,6 +417,7 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "istrue",
 						"sql.database_type_name": "TINYINT",
+						"MYSQL:type":             "tinyint",
 					}),
 				},
 			}, nil),
@@ -430,6 +434,7 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "value",
 						"sql.database_type_name": "TINYINT",
+						"MYSQL:type":             "tinyint",
 					}),
 				},
 			}, nil),
@@ -446,6 +451,7 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "theanswer",
 						"sql.database_type_name": "INT",
+						"MYSQL:type":             "int",
 					}),
 				},
 			}, nil),
@@ -462,10 +468,30 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "theanswer",
 						"sql.database_type_name": "BIGINT",
+						"MYSQL:type":             "bigint",
 					}),
 				},
 			}, nil),
 			expected: `[{"theanswer": 9876543210}]`,
+		},
+		{
+			name:  "decimal",
+			query: "SELECT CAST(int_col AS DECIMAL(10, 2)) AS amount FROM test_types",
+			schema: arrow.NewSchema([]arrow.Field{
+				{
+					Name:     "amount",
+					Type:     &arrow.Decimal64Type{Precision: 10, Scale: 2},
+					Nullable: true,
+					Metadata: arrow.MetadataFrom(map[string]string{
+						"sql.column_name":        "amount",
+						"sql.database_type_name": "DECIMAL",
+						"MYSQL:type":             "decimal",
+						"sql.precision":          "10",
+						"sql.scale":              "2",
+					}),
+				},
+			}, nil),
+			expected: `[{"amount": "12345.00"}]`,
 		},
 		{
 			name:  "float32",
@@ -478,6 +504,7 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "value",
 						"sql.database_type_name": "FLOAT",
+						"MYSQL:type":             "float",
 						"sql.precision":          "9223372036854775807",
 						"sql.scale":              "9223372036854775807",
 					}),
@@ -496,6 +523,7 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "value",
 						"sql.database_type_name": "DOUBLE",
+						"MYSQL:type":             "double",
 						"sql.precision":          "9223372036854775807",
 						"sql.scale":              "9223372036854775807",
 					}),
@@ -514,6 +542,7 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "greeting",
 						"sql.database_type_name": "VARCHAR",
+						"MYSQL:type":             "varchar",
 					}),
 				},
 			}, nil),
@@ -530,6 +559,7 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "data",
 						"sql.database_type_name": "JSON",
+						"MYSQL:type":             "json",
 					}),
 				},
 			}, nil),
@@ -546,6 +576,7 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "status",
 						"sql.database_type_name": "ENUM",
+						"MYSQL:type":             "enum",
 						"mysql.is_enum_set":      "true",
 					}),
 				},
@@ -563,6 +594,7 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "location",
 						"sql.database_type_name": "GEOMETRY",
+						"MYSQL:type":             "geometry",
 						"mysql.is_spatial":       "true",
 					}),
 				},
@@ -580,6 +612,7 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "area",
 						"sql.database_type_name": "GEOMETRY",
+						"MYSQL:type":             "geometry",
 						"mysql.is_spatial":       "true",
 					}),
 				},
@@ -597,6 +630,7 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "shape",
 						"sql.database_type_name": "GEOMETRY",
+						"MYSQL:type":             "geometry",
 						"mysql.is_spatial":       "true",
 					}),
 				},
@@ -614,6 +648,7 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "bitvalue",
 						"sql.database_type_name": "BIT",
+						"MYSQL:type":             "bit",
 					}),
 				},
 			}, nil),
@@ -630,6 +665,7 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "value",
 						"sql.database_type_name": "TINYINT UNSIGNED",
+						"MYSQL:type":             "tinyint unsigned",
 					}),
 				},
 			}, nil),
@@ -646,6 +682,7 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "value",
 						"sql.database_type_name": "SMALLINT UNSIGNED",
+						"MYSQL:type":             "smallint unsigned",
 					}),
 				},
 			}, nil),
@@ -662,6 +699,7 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "value",
 						"sql.database_type_name": "INT UNSIGNED",
+						"MYSQL:type":             "int unsigned",
 					}),
 				},
 			}, nil),
@@ -678,6 +716,7 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "value",
 						"sql.database_type_name": "BIGINT UNSIGNED",
+						"MYSQL:type":             "bigint unsigned",
 					}),
 				},
 			}, nil),
@@ -687,11 +726,15 @@ func (s *MySQLTests) TestSelect() {
 		s.Run(testCase.name, func() {
 			s.NoError(s.stmt.SetSqlQuery(s.ctx, testCase.query))
 
+			schema, err := s.stmt.(adbc.StatementExecuteSchema).ExecuteSchema(s.ctx)
+			s.Require().NoError(err)
+			s.Truef(testCase.schema.Equal(schema), "ExecuteSchema expected: %s\ngot: %s", testCase.schema, schema)
+
 			rdr, rows, err := s.stmt.ExecuteQuery(s.ctx)
-			s.NoError(err)
+			s.Require().NoError(err)
 			defer rdr.Release()
 
-			s.Truef(testCase.schema.Equal(rdr.Schema()), "expected: %s\ngot: %s", testCase.schema, rdr.Schema())
+			s.Truef(testCase.schema.Equal(rdr.Schema()), "ExecuteQuery expected: %s\ngot: %s", testCase.schema, rdr.Schema())
 			s.Equal(int64(-1), rows)
 			s.Truef(rdr.Next(), "no record, error? %s", rdr.Err())
 

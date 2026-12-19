@@ -19,6 +19,7 @@ drop = "test_timestamptz"
 
 [tags]
 sql-type-name = "TIMESTAMP"
+field-type-name = "timestamp"
 
 // part: setup_query
 

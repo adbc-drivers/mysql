@@ -17,6 +17,9 @@
 [setup]
 drop = "test_uint64"
 
+[tags]
+sql-type-name = "BIGINT UNSIGNED"
+
 // part: setup_query
 
 CREATE TABLE test_uint64 (

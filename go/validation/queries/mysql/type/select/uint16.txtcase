@@ -17,6 +17,9 @@
 [setup]
 drop = "test_uint16"
 
+[tags]
+sql-type-name = "SMALLINT UNSIGNED"
+
 // part: setup_query
 
 CREATE TABLE test_uint16 (
