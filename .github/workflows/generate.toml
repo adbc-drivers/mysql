@@ -15,6 +15,9 @@
 driver = "mysql"
 private = false
 
+[lang.go]
+github-stack-behavior = "top"
+
 [[lang.go.validation.configs]]
 service_name = "test-service"
 vendor_version = "mysql"

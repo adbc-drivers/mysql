@@ -54,6 +54,7 @@ permissions:
 
 jobs:
   test:
+    if: github.event_name != 'pull_request' || github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size
     name: "Test/${{ matrix.platform }}_${{ matrix.arch }}"
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -179,6 +180,7 @@ jobs:
           go mod tidy --diff
 
   validate:
+    if: github.event_name != 'pull_request' || github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size
     name: "Validate mysql ${{ matrix.vendor_version }}/${{ matrix.platform }}_${{ matrix.arch }}"
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -330,6 +332,7 @@ jobs:
           retention-days: 7
 
   build:
+    if: github.event_name != 'pull_request' || github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size
     name: "Build mysql/${{ matrix.platform }}_${{ matrix.arch }}"
     needs: test
     runs-on: ${{ matrix.runner }}
@@ -434,6 +437,7 @@ jobs:
           retention-days: 2
 
   package:
+    if: github.event_name != 'pull_request' || github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size
     name: "Generate Packages"
     runs-on: ubuntu-latest
     needs:
@@ -516,6 +520,7 @@ jobs:
           retention-days: 2
 
   test-packages:
+    if: github.event_name != 'pull_request' || github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size
     name: "Test Packages/${{ matrix.platform }}_${{ matrix.arch }}"
     runs-on: ${{ matrix.runner }}
     needs:
@@ -581,6 +586,7 @@ jobs:
 
 
   release:
+    if: github.event_name != 'pull_request' || github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size
     name: "Release (Dry Run)"
     runs-on: ubuntu-latest
     needs:
