@@ -89,7 +89,7 @@ jobs:
           check-latest: true
           go-version-file: go/go.mod
 
-      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e  # v0.11.3
+      - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa  # v0.11.4
         with:
           pixi-version: v0.86.0
           run-install: false
@@ -219,7 +219,7 @@ jobs:
           check-latest: true
           go-version-file: go/go.mod
 
-      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e  # v0.11.3
+      - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa  # v0.11.4
         with:
           pixi-version: v0.86.0
           run-install: false
@@ -353,7 +353,7 @@ jobs:
           go-version-file: go/go.mod
 
       # CGO requires a GCC-like frontend, provide this via MSYS Clang
-      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c  # v2.34.0
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e  # v2.35.0
         id: msys2
         if: matrix.platform == 'windows' && matrix.arch == 'arm64'
         with:
@@ -370,7 +370,7 @@ jobs:
           "$env:STEPS_MSYS2_OUTPUTS_MSYS2_LOCATION\clangarm64\bin" |
             Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e  # v0.11.3
+      - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa  # v0.11.4
         with:
           pixi-version: v0.86.0
           run-install: false
@@ -446,7 +446,7 @@ jobs:
           check-latest: true
           go-version-file: go/go.mod
 
-      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e  # v0.11.3
+      - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa  # v0.11.4
         with:
           pixi-version: v0.86.0
           run-install: false
@@ -520,12 +520,22 @@ jobs:
           - { platform: windows, arch: amd64, runner: windows-latest }
           - { platform: windows, arch: arm64, runner: windows-11-vs2026-arm }
     steps:
-      # for now, install dbc from main
+      - uses: columnar-tech/setup-dbc@529191f71a8f9364377f7142a7748e58c5116024  # v1.0.3
+        if: matrix.platform != 'windows' || matrix.arch != 'arm64'
+        with:
+          skip-drivers: 'true'
+
+      # dbc needs to match the driver architecture, but releases lack Windows ARM64 binaries.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        if: matrix.platform == 'windows' && matrix.arch == 'arm64'
         with:
           cache: false
           go-version: 'stable'
-      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e  # v0.11.3
+      - name: Build dbc for Windows ARM64
+        if: matrix.platform == 'windows' && matrix.arch == 'arm64'
+        run: go install github.com/columnar-tech/dbc/cmd/dbc@main
+
+      - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa  # v0.11.4
         with:
           pixi-version: v0.86.0
           run-install: false
@@ -536,15 +546,10 @@ jobs:
       - name: install package
         # dbc uses the filename as the driver name
         run: |
-          echo "Installing dbc"
-          git clone --depth 1 https://github.com/columnar-tech/dbc
-          cd dbc
-          go build ./cmd/dbc
-          echo "Installed dbc"
           ls -laR ~/packages
           driver_pkg=$(find ~/packages -name '*_${{ matrix.platform }}_${{ matrix.arch }}_*.tar.gz')
           echo "Installing ${driver_pkg}"
-          ./dbc install --no-verify "${driver_pkg}"
+          dbc install --no-verify "${driver_pkg}"
           echo "Installed ${driver_pkg}"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -587,7 +592,7 @@ jobs:
           persist-credentials: false
           submodules: 'recursive'
 
-      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e  # v0.11.3
+      - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa  # v0.11.4
         with:
           pixi-version: v0.86.0
           run-install: false
