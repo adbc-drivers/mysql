@@ -18,7 +18,7 @@ go 1.27.5
 
 require (
 	github.com/adbc-drivers/driverbase-go/driverbase v0.0.0-20261218035111-662f74313635
-	github.com/adbc-drivers/driverbase-go/sqlwrapper v0.0.0-20261221195319-117874c10d65
+	github.com/adbc-drivers/driverbase-go/sqlwrapper v0.0.0-20261221224809-a78c7cff8db3
 	github.com/adbc-drivers/driverbase-go/validation v0.0.0-20260817015335-4ff17728aee2
 	github.com/apache/arrow-adbc/go/adbc v1.13.0
 	github.com/apache/arrow-go/v18 v18.9.0

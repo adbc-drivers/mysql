@@ -208,14 +208,12 @@ func (q *MySQLQuirks) SampleTableSchemaMetadata(tblName string, dt arrow.DataTyp
 	case arrow.INT32:
 		metadata["MYSQL:type"] = "int"
 		metadata["XDBC:precision"] = "10"
-		metadata["XDBC:scale"] = "0"
 	case arrow.INT64:
 		metadata["MYSQL:type"] = "bigint"
 		metadata["XDBC:precision"] = "19"
-		metadata["XDBC:scale"] = "0"
 	case arrow.STRING:
 		metadata["MYSQL:type"] = "varchar"
-		metadata["XDBC:length"] = "255"
+		metadata["XDBC:precision"] = "255"
 	case arrow.FLOAT32:
 		metadata["MYSQL:type"] = "float"
 	case arrow.FLOAT64:
@@ -485,9 +483,7 @@ func (s *MySQLTests) TestSelect() {
 					Type:     arrow.PrimitiveTypes.Float32,
 					Nullable: true,
 					Metadata: arrow.MetadataFrom(map[string]string{
-						"MYSQL:type":     "float",
-						"XDBC:precision": "9223372036854775807",
-						"XDBC:scale":     "9223372036854775807",
+						"MYSQL:type": "float",
 					}),
 				},
 			}, nil),
@@ -502,9 +498,7 @@ func (s *MySQLTests) TestSelect() {
 					Type:     arrow.PrimitiveTypes.Float64,
 					Nullable: true,
 					Metadata: arrow.MetadataFrom(map[string]string{
-						"MYSQL:type":     "double",
-						"XDBC:precision": "9223372036854775807",
-						"XDBC:scale":     "9223372036854775807",
+						"MYSQL:type": "double",
 					}),
 				},
 			}, nil),
@@ -519,8 +513,9 @@ func (s *MySQLTests) TestSelect() {
 					Type:     &arrow.TimestampType{Unit: arrow.Millisecond},
 					Nullable: true,
 					Metadata: arrow.MetadataFrom(map[string]string{
-						"MYSQL:type":                        "datetime",
-						"XDBC:fractional_seconds_precision": "3",
+						"MYSQL:type":     "datetime",
+						"XDBC:precision": "23",
+						"XDBC:scale":     "3",
 					}),
 				},
 			}, nil),

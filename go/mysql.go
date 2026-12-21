@@ -155,52 +155,34 @@ func isSpatialType(name string) bool {
 
 // ConvertRawColumnType handles MySQL types that need a custom Arrow mapping.
 func (m *mySQLTypeConverter) ConvertRawColumnType(colType sqlwrapper.ColumnType) (arrow.DataType, bool, arrow.Metadata, error) {
-	typeName := normalizeTypeName(colType.DatabaseTypeName)
-	nullable := colType.Nullable
-	if isSpatialType(typeName) {
+	colType.DatabaseTypeName = normalizeTypeName(colType.DatabaseTypeName)
+	typeName := colType.DatabaseTypeName
+	var arrowType arrow.DataType
+	switch {
+	case typeName == "bit" || isSpatialType(typeName):
 		// TODO: we should use geoarrow extension types if applicable
-		metadata := arrow.MetadataFrom(map[string]string{metaKeyMySQLType: typeName})
-		return arrow.BinaryTypes.Binary, nullable, metadata, nil
-	}
-
-	switch typeName {
-	case "bit", "enum", "set":
-		metadata := map[string]string{metaKeyMySQLType: typeName}
-		if colType.Length != nil {
-			metadata[sqlwrapper.MetaKeyLength] = strconv.FormatInt(*colType.Length, 10)
-		}
-		if typeName == "bit" {
-			return arrow.BinaryTypes.Binary, nullable, arrow.MetadataFrom(metadata), nil
-		}
-		return arrow.BinaryTypes.String, nullable, arrow.MetadataFrom(metadata), nil
-
-	case "datetime", "timestamp":
-		metadataMap := map[string]string{metaKeyMySQLType: typeName}
+		arrowType = arrow.BinaryTypes.Binary
+	case typeName == "enum" || typeName == "set":
+		arrowType = arrow.BinaryTypes.String
+	case typeName == "datetime" || typeName == "timestamp":
 		timestampType := &arrow.TimestampType{Unit: arrow.Microsecond}
 		if colType.Precision != nil {
 			precision := *colType.Precision
-			metadataMap[sqlwrapper.MetaKeyFractionalSecondsPrecision] = strconv.FormatInt(precision, 10)
 			switch {
 			case precision == 0:
 				timestampType.Unit = arrow.Second
 			case precision >= 1 && precision <= 3:
 				timestampType.Unit = arrow.Millisecond
-			case precision >= 4 && precision <= 6:
-				timestampType.Unit = arrow.Microsecond
 			}
 		}
-
 		if typeName == "timestamp" {
 			timestampType.TimeZone = "UTC"
 		}
-
-		metadata := arrow.MetadataFrom(metadataMap)
-		return timestampType, nullable, metadata, nil
-
+		arrowType = timestampType
 	default:
-		colType.DatabaseTypeName = typeName
 		return m.DefaultTypeConverter.ConvertRawColumnType(colType)
 	}
+	return arrowType, colType.Nullable, m.FieldMetadata(colType), nil
 }
 
 // CreateInserter creates MySQL-specific inserters bound to builders for enhanced performance
