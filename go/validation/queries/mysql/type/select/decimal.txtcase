@@ -15,7 +15,7 @@
 // part: metadata
 
 [tags]
-field-type-name = "decimal"
+sql-type-name = "DECIMAL"
 
 // part: expected_schema
 

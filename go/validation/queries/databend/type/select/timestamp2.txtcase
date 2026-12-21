@@ -15,6 +15,7 @@
 // part: metadata
 
 [tags]
+sql-type-name = "DATETIME"
 field-type-name = "datetime"
 
 // part: setup_query

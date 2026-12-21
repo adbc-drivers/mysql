@@ -15,4 +15,4 @@
 // part: metadata
 
 [tags]
-field-type-name = "blob"
+sql-type-name = "BLOB"

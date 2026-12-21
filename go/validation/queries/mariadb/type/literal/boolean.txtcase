@@ -15,7 +15,7 @@
 // part: metadata
 
 [tags]
-field-type-name = "int"
+sql-type-name = "INT"
 
 // part: expected_schema
 {

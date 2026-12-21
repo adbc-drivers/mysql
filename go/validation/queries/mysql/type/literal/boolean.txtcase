@@ -15,7 +15,7 @@
 // part: metadata
 
 [tags]
-field-type-name = "bigint"
+sql-type-name = "BIGINT"
 
 // part: expected_schema
 

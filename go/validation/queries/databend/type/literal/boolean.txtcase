@@ -15,7 +15,7 @@
 // part: metadata
 
 [tags]
-field-type-name = "smallint"
+sql-type-name = "SMALLINT"
 
 // part: expected_schema
 

@@ -15,8 +15,7 @@
 // part: metadata
 
 [tags]
-sql-type-name = "TIMESTAMP"
-field-type-name = "datetime"
+sql-type-name = "DATETIME"
 
 // part: query
 

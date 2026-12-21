@@ -15,4 +15,4 @@
 // part: metadata
 
 [tags]
-field-type-name = "text"
+sql-type-name = "TEXT"

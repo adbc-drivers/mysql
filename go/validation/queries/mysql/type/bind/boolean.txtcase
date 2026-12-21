@@ -15,7 +15,7 @@
 // part: metadata
 
 [tags]
-field-type-name = "tinyint"
+sql-type-name = "TINYINT"
 
 // part: expected_schema
 

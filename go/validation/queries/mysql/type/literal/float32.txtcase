@@ -15,7 +15,7 @@
 // part: metadata
 
 [tags]
-field-type-name = "float"
+sql-type-name = "FLOAT"
 
 // part: query
 
