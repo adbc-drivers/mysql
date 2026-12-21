@@ -120,7 +120,9 @@ func parseZeroDatetimeBehavior(value string, errorHelper *driverbase.ErrorHelper
 	}
 }
 
-// MySQLTypeConverter provides MySQL-specific type conversion enhancements
+const metaKeyMySQLType = "MYSQL:type"
+
+// mySQLTypeConverter provides MySQL-specific type conversion enhancements
 type mySQLTypeConverter struct {
 	sqlwrapper.DefaultTypeConverter
 
@@ -143,76 +145,35 @@ func normalizeUnsignedTypeName(typeName string) string {
 	return typeName
 }
 
-// ConvertRawColumnType adds the native type name to query and table schemas.
+// ConvertRawColumnType handles MySQL types that need a custom Arrow mapping.
 func (m *mySQLTypeConverter) ConvertRawColumnType(colType sqlwrapper.ColumnType) (arrow.DataType, bool, arrow.Metadata, error) {
-	typeName := strings.ToUpper(colType.DatabaseTypeName)
-	// Preserve the original casing of sql.database_type_name unless reordering UNSIGNED.
-	if normalized := normalizeUnsignedTypeName(typeName); normalized != typeName {
-		typeName = normalized
-		colType.DatabaseTypeName = normalized
-	}
-
-	dt, nullable, metadata, err := m.convertColumnType(colType, typeName)
-	if err != nil {
-		return nil, false, arrow.Metadata{}, err
-	}
-	values := metadata.ToMap()
-	values["MYSQL:type"] = strings.ToLower(typeName)
-	return dt, nullable, arrow.MetadataFrom(values), nil
-}
-
-func (m *mySQLTypeConverter) convertColumnType(colType sqlwrapper.ColumnType, typeName string) (arrow.DataType, bool, arrow.Metadata, error) {
+	typeName := normalizeUnsignedTypeName(strings.ToUpper(colType.DatabaseTypeName))
 	nullable := colType.Nullable
 	switch typeName {
-	case "BIT":
-		// Handle BIT type as binary data
-		metadataMap := map[string]string{
-			"sql.database_type_name": colType.DatabaseTypeName,
-			"sql.column_name":        colType.Name,
-		}
-
+	case "BIT", "ENUM", "SET":
+		metadata := map[string]string{metaKeyMySQLType: strings.ToLower(typeName)}
 		if colType.Length != nil {
-			metadataMap["sql.length"] = fmt.Sprintf("%d", *colType.Length)
+			metadata[sqlwrapper.MetaKeyLength] = strconv.FormatInt(*colType.Length, 10)
 		}
-
-		metadata := arrow.MetadataFrom(metadataMap)
-		return arrow.BinaryTypes.Binary, nullable, metadata, nil
+		if typeName == "BIT" {
+			return arrow.BinaryTypes.Binary, nullable, arrow.MetadataFrom(metadata), nil
+		}
+		return arrow.BinaryTypes.String, nullable, arrow.MetadataFrom(metadata), nil
 
 	case "GEOMETRY", "POINT", "LINESTRING", "POLYGON", "MULTIPOINT", "MULTILINESTRING", "MULTIPOLYGON":
-		// Convert MySQL spatial types to binary with spatial metadata
 		// TODO: we should use geoarrow extension types if applicable
 		metadata := arrow.MetadataFrom(map[string]string{
-			"sql.database_type_name": colType.DatabaseTypeName,
-			"sql.column_name":        colType.Name,
-			"mysql.is_spatial":       "true",
+			metaKeyMySQLType:   strings.ToLower(typeName),
+			"mysql.is_spatial": "true",
 		})
 		return arrow.BinaryTypes.Binary, nullable, metadata, nil
 
-	case "ENUM", "SET":
-		// Handle ENUM/SET as string with special metadata
-		metadataMap := map[string]string{
-			"sql.database_type_name": colType.DatabaseTypeName,
-			"sql.column_name":        colType.Name,
-			"mysql.is_enum_set":      "true",
-		}
-
-		if colType.Length != nil {
-			metadataMap["sql.length"] = fmt.Sprintf("%d", *colType.Length)
-		}
-
-		metadata := arrow.MetadataFrom(metadataMap)
-		return arrow.BinaryTypes.String, nullable, metadata, nil
-
 	case "DATETIME", "TIMESTAMP":
-		metadataMap := map[string]string{
-			sqlwrapper.MetaKeyDatabaseTypeName: colType.DatabaseTypeName,
-			sqlwrapper.MetaKeyColumnName:       colType.Name,
-		}
-
+		metadataMap := map[string]string{metaKeyMySQLType: strings.ToLower(typeName)}
 		timestampType := &arrow.TimestampType{Unit: arrow.Microsecond}
 		if colType.Precision != nil {
 			precision := *colType.Precision
-			metadataMap[sqlwrapper.MetaKeyFractionalSecondsPrecision] = fmt.Sprintf("%d", precision)
+			metadataMap[sqlwrapper.MetaKeyFractionalSecondsPrecision] = strconv.FormatInt(precision, 10)
 			switch {
 			case precision == 0:
 				timestampType.Unit = arrow.Second
@@ -231,7 +192,7 @@ func (m *mySQLTypeConverter) convertColumnType(colType sqlwrapper.ColumnType, ty
 		return timestampType, nullable, metadata, nil
 
 	default:
-		// Fall back to default conversion for standard types
+		colType.DatabaseTypeName = typeName
 		return m.DefaultTypeConverter.ConvertRawColumnType(colType)
 	}
 }
@@ -243,7 +204,7 @@ func (m *mySQLTypeConverter) CreateInserter(field *arrow.Field, builder array.Bu
 	case *extensions.JSONType:
 		return &mysqlJSONInserter{builder: builder}, nil
 	case *arrow.BinaryType:
-		if dbTypeName, ok := field.Metadata.GetValue("sql.database_type_name"); ok && dbTypeName == "BIT" {
+		if dbTypeName, ok := field.Metadata.GetValue(metaKeyMySQLType); ok && dbTypeName == "bit" {
 			return &mysqlBitInserter{builder: builder.(array.BinaryLikeBuilder)}, nil
 		}
 		// Handle MySQL spatial types
