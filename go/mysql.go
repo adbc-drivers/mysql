@@ -136,40 +136,46 @@ func makeTypeConverter(zeroDatetimeBehavior zeroDatetimeBehavior) sqlwrapper.Typ
 	}
 }
 
-// normalizeUnsignedTypeName converts "UNSIGNED INT" -> "INT UNSIGNED" format
-// The go-sql-driver/mysql returns "UNSIGNED X" but the default type converter expects "X UNSIGNED"
-func normalizeUnsignedTypeName(typeName string) string {
-	if after, ok := strings.CutPrefix(typeName, "UNSIGNED "); ok {
-		return after + " UNSIGNED"
+// normalizeTypeName converts the driver's "UNSIGNED INT" to "int unsigned".
+func normalizeTypeName(name string) string {
+	name = strings.ToLower(name)
+	if after, ok := strings.CutPrefix(name, "unsigned "); ok {
+		return after + " unsigned"
 	}
-	return typeName
+	return name
+}
+
+func isSpatialType(name string) bool {
+	switch name {
+	case "geometry", "point", "linestring", "polygon", "multipoint", "multilinestring", "multipolygon":
+		return true
+	}
+	return false
 }
 
 // ConvertRawColumnType handles MySQL types that need a custom Arrow mapping.
 func (m *mySQLTypeConverter) ConvertRawColumnType(colType sqlwrapper.ColumnType) (arrow.DataType, bool, arrow.Metadata, error) {
-	typeName := normalizeUnsignedTypeName(strings.ToUpper(colType.DatabaseTypeName))
+	typeName := normalizeTypeName(colType.DatabaseTypeName)
 	nullable := colType.Nullable
+	if isSpatialType(typeName) {
+		// TODO: we should use geoarrow extension types if applicable
+		metadata := arrow.MetadataFrom(map[string]string{metaKeyMySQLType: typeName})
+		return arrow.BinaryTypes.Binary, nullable, metadata, nil
+	}
+
 	switch typeName {
-	case "BIT", "ENUM", "SET":
-		metadata := map[string]string{metaKeyMySQLType: strings.ToLower(typeName)}
+	case "bit", "enum", "set":
+		metadata := map[string]string{metaKeyMySQLType: typeName}
 		if colType.Length != nil {
 			metadata[sqlwrapper.MetaKeyLength] = strconv.FormatInt(*colType.Length, 10)
 		}
-		if typeName == "BIT" {
+		if typeName == "bit" {
 			return arrow.BinaryTypes.Binary, nullable, arrow.MetadataFrom(metadata), nil
 		}
 		return arrow.BinaryTypes.String, nullable, arrow.MetadataFrom(metadata), nil
 
-	case "GEOMETRY", "POINT", "LINESTRING", "POLYGON", "MULTIPOINT", "MULTILINESTRING", "MULTIPOLYGON":
-		// TODO: we should use geoarrow extension types if applicable
-		metadata := arrow.MetadataFrom(map[string]string{
-			metaKeyMySQLType:   strings.ToLower(typeName),
-			"mysql.is_spatial": "true",
-		})
-		return arrow.BinaryTypes.Binary, nullable, metadata, nil
-
-	case "DATETIME", "TIMESTAMP":
-		metadataMap := map[string]string{metaKeyMySQLType: strings.ToLower(typeName)}
+	case "datetime", "timestamp":
+		metadataMap := map[string]string{metaKeyMySQLType: typeName}
 		timestampType := &arrow.TimestampType{Unit: arrow.Microsecond}
 		if colType.Precision != nil {
 			precision := *colType.Precision
@@ -184,7 +190,7 @@ func (m *mySQLTypeConverter) ConvertRawColumnType(colType sqlwrapper.ColumnType)
 			}
 		}
 
-		if typeName == "TIMESTAMP" {
+		if typeName == "timestamp" {
 			timestampType.TimeZone = "UTC"
 		}
 
@@ -204,11 +210,11 @@ func (m *mySQLTypeConverter) CreateInserter(field *arrow.Field, builder array.Bu
 	case *extensions.JSONType:
 		return &mysqlJSONInserter{builder: builder}, nil
 	case *arrow.BinaryType:
-		if dbTypeName, ok := field.Metadata.GetValue(metaKeyMySQLType); ok && dbTypeName == "bit" {
+		typeName, _ := field.Metadata.GetValue(metaKeyMySQLType)
+		if typeName == "bit" {
 			return &mysqlBitInserter{builder: builder.(array.BinaryLikeBuilder)}, nil
 		}
-		// Handle MySQL spatial types
-		if isSpatial, ok := field.Metadata.GetValue("mysql.is_spatial"); ok && isSpatial == "true" {
+		if isSpatialType(typeName) {
 			return &mysqlSpatialInserter{builder: builder.(array.BinaryLikeBuilder)}, nil
 		}
 		// Fall through to default for non-spatial binary

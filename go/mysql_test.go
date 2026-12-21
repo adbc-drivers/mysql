@@ -595,8 +595,7 @@ func (s *MySQLTests) TestSelect() {
 					Type:     arrow.BinaryTypes.Binary,
 					Nullable: true,
 					Metadata: arrow.MetadataFrom(map[string]string{
-						"MYSQL:type":       "geometry",
-						"mysql.is_spatial": "true",
+						"MYSQL:type": "geometry",
 					}),
 				},
 			}, nil),
@@ -611,8 +610,7 @@ func (s *MySQLTests) TestSelect() {
 					Type:     arrow.BinaryTypes.Binary,
 					Nullable: true,
 					Metadata: arrow.MetadataFrom(map[string]string{
-						"MYSQL:type":       "geometry",
-						"mysql.is_spatial": "true",
+						"MYSQL:type": "geometry",
 					}),
 				},
 			}, nil),
@@ -627,8 +625,7 @@ func (s *MySQLTests) TestSelect() {
 					Type:     arrow.BinaryTypes.Binary,
 					Nullable: true,
 					Metadata: arrow.MetadataFrom(map[string]string{
-						"MYSQL:type":       "geometry",
-						"mysql.is_spatial": "true",
+						"MYSQL:type": "geometry",
 					}),
 				},
 			}, nil),
