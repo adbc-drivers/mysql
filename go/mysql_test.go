@@ -210,24 +210,33 @@ func (q *MySQLQuirks) SampleTableSchemaMetadata(tblName string, dt arrow.DataTyp
 		metadata["sql.database_type_name"] = "int"
 		metadata["sql.precision"] = "10"
 		metadata["sql.scale"] = "0"
+		metadata["MYSQL:type"] = "int"
+		metadata["XDBC:precision"] = "10"
 	case arrow.INT64:
 		metadata["sql.column_name"] = "ints"
 		metadata["sql.database_type_name"] = "bigint"
 		metadata["sql.precision"] = "19"
 		metadata["sql.scale"] = "0"
+		metadata["MYSQL:type"] = "bigint"
+		metadata["XDBC:precision"] = "19"
 	case arrow.STRING:
 		metadata["sql.column_name"] = "strings"
 		metadata["sql.database_type_name"] = "varchar"
 		metadata["sql.length"] = "255"
+		metadata["MYSQL:type"] = "varchar"
+		metadata["XDBC:precision"] = "255"
 	case arrow.FLOAT32:
 		metadata["sql.column_name"] = "floats"
 		metadata["sql.database_type_name"] = "float"
+		metadata["MYSQL:type"] = "float"
 	case arrow.FLOAT64:
 		metadata["sql.column_name"] = "doubles"
 		metadata["sql.database_type_name"] = "double"
+		metadata["MYSQL:type"] = "double"
 	case arrow.BOOL:
 		metadata["sql.column_name"] = "bools"
 		metadata["sql.database_type_name"] = "tinyint"
+		metadata["MYSQL:type"] = "tinyint"
 	}
 
 	return arrow.MetadataFrom(metadata)
@@ -371,9 +380,11 @@ func (s *MySQLTests) TestSelect() {
 			bigint_col BIGINT,
 			float_col FLOAT,
 			double_col DOUBLE,
+			datetime_col DATETIME(3),
 			varchar_col VARCHAR(100),
 			json_col JSON,
 			enum_col ENUM('active', 'inactive'),
+			set_col SET('read', 'write'),
 			point_col POINT,
 			polygon_col POLYGON,
 			geometry_col GEOMETRY,
@@ -390,8 +401,8 @@ func (s *MySQLTests) TestSelect() {
 	// Insert test data including spatial data
 	s.NoError(s.stmt.SetSqlQuery(s.ctx, `
 		INSERT INTO test_types VALUES (
-			1, 42, 12345, 9876543210, 3.25, 6.75, 'hello world',
-			'{"key": "value", "number": 42}', 'active',
+			1, 42, 12345, 9876543210, 3.25, 6.75, '2023-05-15 13:45:30.123', 'hello world',
+			'{"key": "value", "number": 42}', 'active', 'read,write',
 			ST_GeomFromText('POINT(1 2)'),
 			ST_GeomFromText('POLYGON((0 0, 0 3, 3 3, 3 0, 0 0))'),
 			ST_GeomFromText('LINESTRING(0 0, 1 1, 2 2)'),
@@ -401,6 +412,22 @@ func (s *MySQLTests) TestSelect() {
 	`))
 	_, err = s.stmt.ExecuteUpdate(s.ctx)
 	s.NoError(err)
+
+	timeField := func(name string, dt arrow.DataType, precision, scale string) arrow.Field {
+		return arrow.Field{
+			Name:     name,
+			Type:     dt,
+			Nullable: true,
+			Metadata: arrow.MetadataFrom(map[string]string{
+				"sql.column_name":                  name,
+				"sql.database_type_name":           "TIME",
+				"sql.fractional_seconds_precision": scale,
+				"MYSQL:type":                       "time",
+				"XDBC:precision":                   precision,
+				"XDBC:scale":                       scale,
+			}),
+		}
+	}
 
 	for _, testCase := range []selectCase{
 		{
@@ -414,6 +441,7 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "istrue",
 						"sql.database_type_name": "TINYINT",
+						"MYSQL:type":             "tinyint",
 					}),
 				},
 			}, nil),
@@ -430,6 +458,7 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "value",
 						"sql.database_type_name": "TINYINT",
+						"MYSQL:type":             "tinyint",
 					}),
 				},
 			}, nil),
@@ -446,6 +475,7 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "theanswer",
 						"sql.database_type_name": "INT",
+						"MYSQL:type":             "int",
 					}),
 				},
 			}, nil),
@@ -462,10 +492,32 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "theanswer",
 						"sql.database_type_name": "BIGINT",
+						"MYSQL:type":             "bigint",
 					}),
 				},
 			}, nil),
 			expected: `[{"theanswer": 9876543210}]`,
+		},
+		{
+			name:  "decimal",
+			query: "SELECT CAST(int_col AS DECIMAL(10, 2)) AS amount FROM test_types",
+			schema: arrow.NewSchema([]arrow.Field{
+				{
+					Name:     "amount",
+					Type:     &arrow.Decimal64Type{Precision: 10, Scale: 2},
+					Nullable: true,
+					Metadata: arrow.MetadataFrom(map[string]string{
+						"sql.column_name":        "amount",
+						"sql.database_type_name": "DECIMAL",
+						"sql.precision":          "10",
+						"sql.scale":              "2",
+						"MYSQL:type":             "decimal",
+						"XDBC:precision":         "10",
+						"XDBC:scale":             "2",
+					}),
+				},
+			}, nil),
+			expected: `[{"amount": "12345.00"}]`,
 		},
 		{
 			name:  "float32",
@@ -480,6 +532,7 @@ func (s *MySQLTests) TestSelect() {
 						"sql.database_type_name": "FLOAT",
 						"sql.precision":          "9223372036854775807",
 						"sql.scale":              "9223372036854775807",
+						"MYSQL:type":             "float",
 					}),
 				},
 			}, nil),
@@ -498,10 +551,45 @@ func (s *MySQLTests) TestSelect() {
 						"sql.database_type_name": "DOUBLE",
 						"sql.precision":          "9223372036854775807",
 						"sql.scale":              "9223372036854775807",
+						"MYSQL:type":             "double",
 					}),
 				},
 			}, nil),
 			expected: `[{"value": 6.75}]`,
+		},
+		{
+			name: "time",
+			query: `SELECT
+				CAST(datetime_col AS TIME(0)) AS t0,
+				CAST(datetime_col AS TIME(3)) AS t3,
+				CAST(datetime_col AS TIME(6)) AS t6
+			FROM test_types`,
+			schema: arrow.NewSchema([]arrow.Field{
+				timeField("t0", arrow.FixedWidthTypes.Time32s, "10", "0"),
+				timeField("t3", arrow.FixedWidthTypes.Time32ms, "14", "3"),
+				timeField("t6", arrow.FixedWidthTypes.Time64us, "17", "6"),
+			}, nil),
+			expected: `[{"t0": "13:45:30", "t3": "13:45:30.123", "t6": "13:45:30.123000"}]`,
+		},
+		{
+			name:  "datetime",
+			query: "SELECT datetime_col AS event_time FROM test_types",
+			schema: arrow.NewSchema([]arrow.Field{
+				{
+					Name:     "event_time",
+					Type:     &arrow.TimestampType{Unit: arrow.Millisecond},
+					Nullable: true,
+					Metadata: arrow.MetadataFrom(map[string]string{
+						"sql.column_name":                  "event_time",
+						"sql.database_type_name":           "DATETIME",
+						"sql.fractional_seconds_precision": "3",
+						"MYSQL:type":                       "datetime",
+						"XDBC:precision":                   "23",
+						"XDBC:scale":                       "3",
+					}),
+				},
+			}, nil),
+			expected: `[{"event_time": 1684158330123}]`,
 		},
 		{
 			name:  "string",
@@ -514,6 +602,7 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "greeting",
 						"sql.database_type_name": "VARCHAR",
+						"MYSQL:type":             "varchar",
 					}),
 				},
 			}, nil),
@@ -530,6 +619,7 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "data",
 						"sql.database_type_name": "JSON",
+						"MYSQL:type":             "json",
 					}),
 				},
 			}, nil),
@@ -546,11 +636,28 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "status",
 						"sql.database_type_name": "ENUM",
-						"mysql.is_enum_set":      "true",
+						"MYSQL:type":             "enum",
 					}),
 				},
 			}, nil),
 			expected: `[{"status": "active"}]`,
+		},
+		{
+			name:  "set",
+			query: "SELECT set_col AS permissions FROM test_types",
+			schema: arrow.NewSchema([]arrow.Field{
+				{
+					Name:     "permissions",
+					Type:     arrow.BinaryTypes.String,
+					Nullable: true,
+					Metadata: arrow.MetadataFrom(map[string]string{
+						"sql.column_name":        "permissions",
+						"sql.database_type_name": "SET",
+						"MYSQL:type":             "set",
+					}),
+				},
+			}, nil),
+			expected: `[{"permissions": "read,write"}]`,
 		},
 		{
 			name:  "point",
@@ -563,7 +670,7 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "location",
 						"sql.database_type_name": "GEOMETRY",
-						"mysql.is_spatial":       "true",
+						"MYSQL:type":             "geometry",
 					}),
 				},
 			}, nil),
@@ -580,7 +687,7 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "area",
 						"sql.database_type_name": "GEOMETRY",
-						"mysql.is_spatial":       "true",
+						"MYSQL:type":             "geometry",
 					}),
 				},
 			}, nil),
@@ -597,7 +704,7 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "shape",
 						"sql.database_type_name": "GEOMETRY",
-						"mysql.is_spatial":       "true",
+						"MYSQL:type":             "geometry",
 					}),
 				},
 			}, nil),
@@ -614,6 +721,7 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "bitvalue",
 						"sql.database_type_name": "BIT",
+						"MYSQL:type":             "bit",
 					}),
 				},
 			}, nil),
@@ -630,6 +738,7 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "value",
 						"sql.database_type_name": "TINYINT UNSIGNED",
+						"MYSQL:type":             "tinyint unsigned",
 					}),
 				},
 			}, nil),
@@ -646,6 +755,7 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "value",
 						"sql.database_type_name": "SMALLINT UNSIGNED",
+						"MYSQL:type":             "smallint unsigned",
 					}),
 				},
 			}, nil),
@@ -662,6 +772,7 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "value",
 						"sql.database_type_name": "INT UNSIGNED",
+						"MYSQL:type":             "int unsigned",
 					}),
 				},
 			}, nil),
@@ -678,6 +789,7 @@ func (s *MySQLTests) TestSelect() {
 					Metadata: arrow.MetadataFrom(map[string]string{
 						"sql.column_name":        "value",
 						"sql.database_type_name": "BIGINT UNSIGNED",
+						"MYSQL:type":             "bigint unsigned",
 					}),
 				},
 			}, nil),
@@ -687,11 +799,15 @@ func (s *MySQLTests) TestSelect() {
 		s.Run(testCase.name, func() {
 			s.NoError(s.stmt.SetSqlQuery(s.ctx, testCase.query))
 
+			schema, err := s.stmt.(adbc.StatementExecuteSchema).ExecuteSchema(s.ctx)
+			s.Require().NoError(err)
+			s.Truef(testCase.schema.Equal(schema), "ExecuteSchema expected: %s\ngot: %s", testCase.schema, schema)
+
 			rdr, rows, err := s.stmt.ExecuteQuery(s.ctx)
-			s.NoError(err)
+			s.Require().NoError(err)
 			defer rdr.Release()
 
-			s.Truef(testCase.schema.Equal(rdr.Schema()), "expected: %s\ngot: %s", testCase.schema, rdr.Schema())
+			s.Truef(testCase.schema.Equal(rdr.Schema()), "ExecuteQuery expected: %s\ngot: %s", testCase.schema, rdr.Schema())
 			s.Equal(int64(-1), rows)
 			s.Truef(rdr.Next(), "no record, error? %s", rdr.Err())
 

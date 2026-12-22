@@ -19,6 +19,8 @@ drop = "test_timestamptz"
 
 [tags]
 sql-type-name = "TIMESTAMP"
+// Override the upstream field-type-name to match what MySQL reports.
+field-type-name = "timestamp"
 
 // part: setup_query
 
