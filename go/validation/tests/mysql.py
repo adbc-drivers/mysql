@@ -33,6 +33,7 @@ class MySQLQuirks(model.DriverQuirks):
         get_objects_constraints_foreign=False,
         get_objects_constraints_primary=False,
         get_objects_constraints_unique=False,
+        get_objects_tabletypes_filter=True,
         statement_bind=True,
         statement_bulk_ingest=True,
         statement_bulk_ingest_catalog=True,
@@ -166,6 +167,7 @@ class DatabendQuirks(MySQLQuirks):
     features = MySQLQuirks.features.with_values(
         connection_get_table_schema=False,
         get_objects=False,
+        get_objects_tabletypes_filter=False,
         statement_bind=False,
         statement_bulk_ingest=False,
         statement_bulk_ingest_catalog=False,
