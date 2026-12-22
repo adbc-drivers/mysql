@@ -413,6 +413,22 @@ func (s *MySQLTests) TestSelect() {
 	_, err = s.stmt.ExecuteUpdate(s.ctx)
 	s.NoError(err)
 
+	timeField := func(name string, dt arrow.DataType, precision, scale string) arrow.Field {
+		return arrow.Field{
+			Name:     name,
+			Type:     dt,
+			Nullable: true,
+			Metadata: arrow.MetadataFrom(map[string]string{
+				"sql.column_name":                  name,
+				"sql.database_type_name":           "TIME",
+				"sql.fractional_seconds_precision": scale,
+				"MYSQL:type":                       "time",
+				"XDBC:precision":                   precision,
+				"XDBC:scale":                       scale,
+			}),
+		}
+	}
+
 	for _, testCase := range []selectCase{
 		{
 			name:  "boolean",
@@ -540,6 +556,20 @@ func (s *MySQLTests) TestSelect() {
 				},
 			}, nil),
 			expected: `[{"value": 6.75}]`,
+		},
+		{
+			name: "time",
+			query: `SELECT
+				CAST(datetime_col AS TIME(0)) AS t0,
+				CAST(datetime_col AS TIME(3)) AS t3,
+				CAST(datetime_col AS TIME(6)) AS t6
+			FROM test_types`,
+			schema: arrow.NewSchema([]arrow.Field{
+				timeField("t0", arrow.FixedWidthTypes.Time32s, "10", "0"),
+				timeField("t3", arrow.FixedWidthTypes.Time32ms, "14", "3"),
+				timeField("t6", arrow.FixedWidthTypes.Time64us, "17", "6"),
+			}, nil),
+			expected: `[{"t0": "13:45:30", "t3": "13:45:30.123", "t6": "13:45:30.123000"}]`,
 		},
 		{
 			name:  "datetime",

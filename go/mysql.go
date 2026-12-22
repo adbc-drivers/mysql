@@ -127,11 +127,13 @@ type mySQLTypeConverter struct {
 	sqlwrapper.DefaultTypeConverter
 
 	zeroDatetimeBehavior zeroDatetimeBehavior
+	useMySQLTimeWidth    bool
 }
 
-func makeTypeConverter(zeroDatetimeBehavior zeroDatetimeBehavior) sqlwrapper.TypeConverter {
+func makeTypeConverter(vendor string, zeroDatetimeBehavior zeroDatetimeBehavior) sqlwrapper.TypeConverter {
 	return &mySQLTypeConverter{
 		VendorName:           "MySQL",
+		useMySQLTimeWidth:    vendor == OptionValueVendorMySQL,
 		zeroDatetimeBehavior: zeroDatetimeBehavior,
 	}
 }
@@ -157,6 +159,16 @@ func isSpatialType(name string) bool {
 func (m *mySQLTypeConverter) ConvertRawColumnType(colType sqlwrapper.ColumnType) (arrow.DataType, bool, arrow.Metadata, error) {
 	colType.DatabaseTypeName = normalizeUnsignedTypeName(colType.DatabaseTypeName)
 	typeName := strings.ToLower(colType.DatabaseTypeName)
+	if typeName == "time" && m.useMySQLTimeWidth && colType.Length == nil && colType.Precision != nil {
+		// MySQL TIME can include a sign and three hour digits (-HHH:MM:SS).
+		switch fsp := *colType.Precision; {
+		case fsp == 0:
+			colType.Length = new(int64(10))
+		case fsp > 0 && fsp <= 6:
+			colType.Length = new(10 + 1 + fsp)
+		}
+	}
+
 	var arrowType arrow.DataType
 	switch {
 	case typeName == "bit" || isSpatialType(typeName):
@@ -571,7 +583,7 @@ type mysqlStatement struct {
 }
 
 func (s *mysqlStatement) MakeTypeConverter(vendorName string) sqlwrapper.TypeConverter {
-	return makeTypeConverter(s.zeroDatetimeBehavior)
+	return makeTypeConverter(s.Conn.Derived.(*mysqlConnectionImpl).vendor, s.zeroDatetimeBehavior)
 }
 
 // SetSubstraitPlan translates the Substrait plan into SQL and sets it as the
