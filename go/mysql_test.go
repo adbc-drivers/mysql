@@ -758,6 +758,162 @@ func (s *MySQLTestSuite) TearDownSuite() {
 	s.mem.AssertSize(s.T(), 0)
 }
 
+func (s *MySQLTestSuite) TestGetObjectsColumnMetadata() {
+	r := s.Require()
+	ctx := s.ctx
+	catalog, err := s.cnxn.(adbc.GetSetOptionsWithContext).GetOption(ctx, adbc.OptionKeyCurrentCatalog)
+	r.NoError(err)
+	table := fmt.Sprintf("adbcxdbc%d", time.Now().UnixNano())
+	type columnCase struct {
+		decl, typeName string
+		mysqlType      int16
+		size           int32
+		sqlType        int16
+		digits, sub    int16 // -1 denotes a null decimal digit count or datetime subcode.
+	}
+	// MySQL 9.7.1 result field IDs, MySQL JDBC driver sizes and scales,
+	// and Flight SQL type codes and datetime subcodes.
+	cases := []columnCase{
+		{"INT AUTO_INCREMENT PRIMARY KEY", "int", 3, 10, 4, -1, -1},
+		{"INT DEFAULT 42", "int", 3, 10, 4, -1, -1},
+		{"INT AS (c1 + 1) STORED", "int", 3, 10, 4, -1, -1},
+		{"INT AS (c1 + 2) VIRTUAL", "int", 3, 10, 4, -1, -1},
+		{"VARCHAR(37)", "varchar", 253, 37, 12, -1, -1},
+		{"BIT(13)", "bit", 16, 13, -7, -1, -1},
+		{"TINYINT(1)", "tinyint", 1, 3, -6, -1, -1},
+		{"TINYINT", "tinyint", 1, 3, -6, -1, -1},
+		{"SMALLINT", "smallint", 2, 5, 5, -1, -1},
+		{"MEDIUMINT", "mediumint", 9, 7, 4, -1, -1},
+		{"INT", "int", 3, 10, 4, -1, -1},
+		{"BIGINT", "bigint", 8, 19, -5, -1, -1},
+		{"TINYINT UNSIGNED", "tinyint unsigned", 1, 3, -6, -1, -1},
+		{"SMALLINT UNSIGNED", "smallint unsigned", 2, 5, 5, -1, -1},
+		{"MEDIUMINT UNSIGNED", "mediumint unsigned", 9, 8, 4, -1, -1},
+		{"INT UNSIGNED", "int unsigned", 3, 10, 4, -1, -1},
+		{"BIGINT UNSIGNED", "bigint unsigned", 8, 20, -5, -1, -1},
+		{"DECIMAL(18,4)", "decimal", 246, 18, 3, 4, -1},
+		{"DECIMAL(12,0)", "decimal", 246, 12, 3, 0, -1},
+		{"DECIMAL(65,30)", "decimal", 246, 65, 3, 30, -1},
+		{"FLOAT", "float", 4, 12, 7, 0, -1},
+		{"DOUBLE", "double", 5, 22, 8, 0, -1},
+		{"DOUBLE(15,2)", "double", 5, 15, 8, 2, -1},
+		{"YEAR", "year", 13, 4, 9, -1, 1},
+		{"DATE", "date", 10, 10, 9, -1, 1},
+		{"TIME", "time", 11, 8, 9, -1, 2},
+		{"TIME(6)", "time", 11, 15, 9, -1, 2},
+		{"DATETIME", "datetime", 12, 19, 9, -1, 3},
+		{"DATETIME(6)", "datetime", 12, 26, 9, -1, 3},
+		{"TIMESTAMP DEFAULT CURRENT_TIMESTAMP", "timestamp", 7, 19, 9, -1, 3},
+		{"TIMESTAMP(3)", "timestamp", 7, 23, 9, -1, 3},
+		{"CHAR(0)", "char", 254, 0, 1, -1, -1},
+		{"CHAR(7)", "char", 254, 7, 1, -1, -1},
+		{"TINYTEXT", "tinytext", 252, 255, 12, -1, -1},
+		{"TEXT", "text", 252, 65535, -1, -1, -1},
+		{"MEDIUMTEXT", "mediumtext", 252, 16777215, -1, -1, -1},
+		{"LONGTEXT", "longtext", 252, math.MaxInt32, -1, -1, -1},
+		{"BINARY(4)", "binary", 254, 4, -2, -1, -1},
+		{"VARBINARY(64)", "varbinary", 253, 64, -3, -1, -1},
+		{"TINYBLOB", "tinyblob", 252, 255, -3, -1, -1},
+		{"BLOB", "blob", 252, 65535, -4, -1, -1},
+		{"MEDIUMBLOB", "mediumblob", 252, 16777215, -4, -1, -1},
+		{"LONGBLOB", "longblob", 252, math.MaxInt32, -4, -1, -1},
+		{"ENUM('unsigned','x')", "enum", 254, 8, 1, -1, -1},
+		{"SET('unsigned','y')", "set", 254, 10, 1, -1, -1},
+		{"JSON", "json", 245, 1 << 30, 2016, -1, -1},
+		{"GEOMETRY", "geometry", 255, 65535, -3, -1, -1},
+		{"POINT", "point", 255, 65535, -3, -1, -1},
+		{"LINESTRING", "linestring", 255, 65535, -3, -1, -1},
+		{"POLYGON", "polygon", 255, 65535, -3, -1, -1},
+		{"MULTIPOINT", "multipoint", 255, 65535, -3, -1, -1},
+		{"MULTILINESTRING", "multilinestring", 255, 65535, -3, -1, -1},
+		{"MULTIPOLYGON", "multipolygon", 255, 65535, -3, -1, -1},
+		{"GEOMETRYCOLLECTION", "geomcollection", 255, 65535, -3, -1, -1},
+	}
+	r.NoError(s.stmt.SetSqlQuery(ctx, "SELECT CAST(SUBSTRING_INDEX(VERSION(), '.', 1) AS SIGNED)"))
+	version, _, err := s.stmt.ExecuteQuery(ctx)
+	r.NoError(err)
+	r.True(version.Next())
+	major := version.RecordBatch().Column(0).(*array.Int64).Value(0)
+	version.Release()
+	if major >= 9 {
+		cases = append(cases, columnCase{"VECTOR(12)", "vector", 242, 48, 50, -1, -1})
+	}
+
+	definitions := make([]string, len(cases))
+	for i, tc := range cases {
+		definitions[i] = fmt.Sprintf("c%d %s", i, tc.decl)
+	}
+	exec := func(query string) {
+		s.T().Helper()
+		r.NoError(s.stmt.SetSqlQuery(ctx, query))
+		_, err := s.stmt.ExecuteUpdate(ctx)
+		r.NoError(err)
+	}
+	exec("CREATE TABLE " + table + " (" + strings.Join(definitions, ", ") + ") CHARACTER SET utf8mb4")
+	defer exec("DROP TABLE " + table)
+
+	reader, err := s.cnxn.GetObjects(ctx, adbc.ObjectDepthAll, &catalog, nil, &table, nil, nil)
+	r.NoError(err)
+	defer reader.Release()
+	r.True(reader.Next())
+	rec := reader.RecordBatch()
+	r.EqualValues(1, rec.NumRows())
+	schemas := rec.Column(1).(*array.List).ListValues().(*array.Struct)
+	r.Equal(1, schemas.Len())
+	tables := schemas.Field(1).(*array.List).ListValues().(*array.Struct)
+	r.Equal(1, tables.Len())
+	r.Equal(table, tables.Field(0).(*array.String).Value(0))
+	cols := tables.Field(2).(*array.List).ListValues().(*array.Struct)
+	r.Equal(len(cases), cols.Len())
+	field := func(name string) arrow.Array {
+		idx, ok := cols.DataType().(*arrow.StructType).FieldIdx(name)
+		r.True(ok, name)
+		return cols.Field(idx)
+	}
+	names := field("column_name").(*array.String)
+	positions := field("ordinal_position").(*array.Int32)
+	mysqlTypes := field("xdbc_data_type").(*array.Int16)
+	sqlTypes := field("xdbc_sql_data_type").(*array.Int16)
+	typeNames := field("xdbc_type_name").(*array.String)
+	sizes := field("xdbc_column_size").(*array.Int32)
+	digits := field("xdbc_decimal_digits").(*array.Int16)
+	subcodes := field("xdbc_datetime_sub").(*array.Int16)
+	auto := field("xdbc_is_autoincrement").(*array.Boolean)
+	generated := field("xdbc_is_generatedcolumn").(*array.Boolean)
+	checkNullable := func(values *array.Int16, i int, want int16) {
+		s.T().Helper()
+		r.Equal(want == -1, values.IsNull(i), cases[i].decl)
+		if want != -1 {
+			r.Equal(want, values.Value(i), cases[i].decl)
+		}
+	}
+	for i, tc := range cases {
+		r.Equal(fmt.Sprintf("c%d", i), names.Value(i), tc.decl)
+		r.Equal(int32(i+1), positions.Value(i), tc.decl)
+		r.False(mysqlTypes.IsNull(i), tc.decl)
+		r.Equal(tc.mysqlType, mysqlTypes.Value(i), tc.decl)
+		r.False(sqlTypes.IsNull(i), tc.decl)
+		r.Equal(tc.sqlType, sqlTypes.Value(i), tc.decl)
+		r.False(typeNames.IsNull(i), tc.decl)
+		r.Equal(tc.typeName, typeNames.Value(i), tc.decl)
+		r.False(sizes.IsNull(i), tc.decl)
+		r.Equal(tc.size, sizes.Value(i), tc.decl)
+		checkNullable(digits, i, tc.digits)
+		checkNullable(subcodes, i, tc.sub)
+		r.False(auto.IsNull(i), tc.decl)
+		r.Equal(i == 0, auto.Value(i), tc.decl)
+		r.False(generated.IsNull(i), tc.decl)
+		r.Equal(i == 2 || i == 3, generated.Value(i), tc.decl)
+	}
+	r.Equal("NO", field("xdbc_is_nullable").(*array.String).Value(0))
+	r.Equal("42", field("xdbc_column_def").(*array.String).Value(1))
+	octets := field("xdbc_char_octet_length").(*array.Int32)
+	r.True(octets.IsNull(0))
+	r.Equal(int32(37*4), octets.Value(4)) // utf8mb4
+	r.False(reader.Next())
+	r.NoError(reader.Err())
+}
+
 func (s *MySQLTestSuite) TestCancelStreamingQuery() {
 	stmt, err := s.cnxn.NewStatement(s.ctx)
 	s.Require().NoError(err)
