@@ -136,11 +136,11 @@ func makeTypeConverter(zeroDatetimeBehavior zeroDatetimeBehavior) sqlwrapper.Typ
 	}
 }
 
-// normalizeTypeName converts the driver's "UNSIGNED INT" to "int unsigned".
-func normalizeTypeName(name string) string {
-	name = strings.ToLower(name)
-	if after, ok := strings.CutPrefix(name, "unsigned "); ok {
-		return after + " unsigned"
+// normalizeUnsignedTypeName reorders "UNSIGNED INT" while preserving the case
+// reported in sql.database_type_name.
+func normalizeUnsignedTypeName(name string) string {
+	if prefix, typ, ok := strings.Cut(name, " "); ok && strings.EqualFold(prefix, "UNSIGNED") {
+		return typ + " " + prefix
 	}
 	return name
 }
@@ -155,8 +155,8 @@ func isSpatialType(name string) bool {
 
 // ConvertRawColumnType handles MySQL types that need a custom Arrow mapping.
 func (m *mySQLTypeConverter) ConvertRawColumnType(colType sqlwrapper.ColumnType) (arrow.DataType, bool, arrow.Metadata, error) {
-	colType.DatabaseTypeName = normalizeTypeName(colType.DatabaseTypeName)
-	typeName := colType.DatabaseTypeName
+	colType.DatabaseTypeName = normalizeUnsignedTypeName(colType.DatabaseTypeName)
+	typeName := strings.ToLower(colType.DatabaseTypeName)
 	var arrowType arrow.DataType
 	switch {
 	case typeName == "bit" || isSpatialType(typeName):
