@@ -62,7 +62,8 @@ type sqlExpr struct {
 	// column of a table or subquery
 	column string
 	// integerLiteral marks literals MySQL would read as column positions in
-	// ORDER BY, including through references to projected literals.
+	// ORDER BY and GROUP BY, including through references to projected
+	// literals.
 	integerLiteral bool
 	// qualified is the expression with its column references qualified. It's
 	// set for projected expressions that aren't a column.
@@ -81,9 +82,14 @@ type selectQuery struct {
 	columns []sqlExpr
 	// hidden are extra columns selected after columns, holding the keys of
 	// orderBy when q is read as a subquery
-	hidden  []string
-	where   []string
-	orderBy []sortKey
+	hidden []string
+	where  []string
+	// groupBy holds the GROUP BY keys. aggregated is set once the columns
+	// are aggregates and grouping keys, even without a GROUP BY, so that
+	// filters, sorts and projections are applied to a subquery.
+	groupBy    []string
+	aggregated bool
+	orderBy    []sortKey
 	// offset is the number of rows to skip, and limit the number of rows to
 	// return, or noLimit
 	offset int64
@@ -201,6 +207,10 @@ func (q *selectQuery) toSQL(names []string) string {
 		sb.WriteString(" WHERE ")
 		sb.WriteString(strings.Join(q.where, " AND "))
 	}
+	if len(q.groupBy) > 0 {
+		sb.WriteString(" GROUP BY ")
+		sb.WriteString(strings.Join(q.groupBy, ", "))
+	}
 	if len(q.orderBy) > 0 {
 		sb.WriteString(" ORDER BY ")
 		for i, key := range q.orderBy {
@@ -254,8 +264,8 @@ type extensionFunction struct {
 }
 
 // planToSQL translates a Substrait plan into a MySQL query. Currently only
-// FilterRels, FetchRels, SortRels and ProjectRels over a ReadRel over a
-// NamedTable are supported.
+// FilterRels, FetchRels, SortRels, ProjectRels and AggregateRels over a
+// ReadRel over a NamedTable are supported.
 func planToSQL(plan *substraitpb.Plan) (string, error) {
 	if len(plan.GetParameterBindings()) > 0 {
 		return "", substraitUnsupported("parameter bindings")
@@ -357,6 +367,8 @@ func (t *substraitTranslator) relToQuery(rel *substraitpb.Rel) (*selectQuery, er
 		return t.sortRelToQuery(r.Sort)
 	case *substraitpb.Rel_Project:
 		return t.projectRelToQuery(r.Project)
+	case *substraitpb.Rel_Aggregate:
+		return t.aggregateRelToQuery(r.Aggregate)
 	default:
 		return nil, substraitUnsupported("relation type %T", rel.GetRelType())
 	}
@@ -440,12 +452,13 @@ func (t *substraitTranslator) filterRelToQuery(filter *substraitpb.FilterRel) (*
 		return nil, substraitInvalid("FilterRel has no condition")
 	}
 	// A filter only drops rows, so it can be merged into its input's WHERE
-	// clause, unless the input has a LIMIT, which has to be applied first
+	// clause, unless the input has a LIMIT or aggregates, which have to be
+	// applied first
 	q, err := t.relToQuery(filter.GetInput())
 	if err != nil {
 		return nil, err
 	}
-	if q.limited() {
+	if q.limited() || q.aggregated {
 		q = q.wrap()
 	}
 	if err := t.addFilter(q, filter.GetCondition()); err != nil {
@@ -488,6 +501,10 @@ func (t *substraitTranslator) projectRelToQuery(project *substraitpb.ProjectRel)
 	if err != nil {
 		return nil, err
 	}
+	// Expressions over aggregates are computed from a subquery
+	if q.aggregated {
+		q = q.wrap()
+	}
 	// Expressions are added to the select list, so filters and sorts above
 	// them use them directly. They can't reference each other.
 	input, qualified := q.columns, q.qualifiedColumns()
@@ -528,8 +545,9 @@ func (t *substraitTranslator) sortRelToQuery(sort *substraitpb.SortRel) (*select
 	if err != nil {
 		return nil, err
 	}
-	// The sort applies to the rows after the input's LIMIT
-	if q.limited() {
+	// The sort applies to the rows after the input's LIMIT, and to
+	// aggregates through a subquery
+	if q.limited() || q.aggregated {
 		q = q.wrap()
 	}
 	input := q.qualifiedColumns()
@@ -968,7 +986,8 @@ func literalToSQL(lit *substraitpb.Expression_Literal) (sqlExpr, error) {
 			Precision: l.Decimal.GetPrecision(),
 			Scale:     l.Decimal.GetScale(),
 		}}}
-		return sqlExpr{sql: sql, typ: typ}, nil
+		// Without a scale, the literal is written as an integer
+		return sqlExpr{sql: sql, typ: typ, integerLiteral: l.Decimal.GetScale() == 0}, nil
 	case *substraitpb.Expression_Literal_Date:
 		if l.Date < minDateLiteral || l.Date > maxDateLiteral {
 			return sqlExpr{}, substraitUnsupported("date literals outside MySQL's range 1000-01-01 to 9999-12-31")
