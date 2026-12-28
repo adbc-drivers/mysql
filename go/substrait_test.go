@@ -2557,13 +2557,14 @@ func TestSubstraitAggregateSQL(t *testing.T) {
 					f.measure(urnArithmetic, "sum", nil, f.col(0)),
 					f.measure(urnArithmetic, "sum0", nil, f.col(0)),
 					f.measure(urnArithmetic, "avg", nil, f.col(2)),
+					f.measure(urnArithmetic, "avg", nil, lit(float32(2.5))),
 					f.measure(urnArithmetic, "min", nil, f.col(2)),
 					f.measure(urnArithmetic, "max", nil, f.col(0)),
 				})
 			},
-			names: []string{"a", "b", "c", "d", "e", "f", "g"},
+			names: []string{"a", "b", "c", "d", "e", "e32", "f", "g"},
 			expected: "SELECT COUNT(*) AS `a`, COUNT(`name`) AS `b`, SUM(`id`) AS `c`, COALESCE(SUM(`id`), 0) AS `d`, " +
-				"AVG(`weird``col`) AS `e`, MIN(`weird``col`) AS `f`, MAX(`id`) AS `g` FROM `t`",
+				"AVG(`weird``col`) AS `e`, CAST(AVG(2.5e+00) AS FLOAT) AS `e32`, MIN(`weird``col`) AS `f`, MAX(`id`) AS `g` FROM `t`",
 		},
 		{
 			name: "group_by",

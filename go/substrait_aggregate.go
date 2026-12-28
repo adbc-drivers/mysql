@@ -277,7 +277,13 @@ func aggregateFunctionToSQL(decl extensionFunction, what string, args []sqlExpr,
 		if err := argIs(isFloatType); err != nil {
 			return "", err
 		}
-		return call("AVG")
+		sql, err := call("AVG")
+		if err != nil || args[0].typ.GetFp32() == nil {
+			return sql, err
+		}
+		// MySQL averages FLOATs as doubles, while Substrait's average of fp32
+		// is an fp32
+		return "CAST(" + sql + " AS FLOAT)", nil
 
 	case (decl.urn == urnFunctionsArithmetic || decl.urn == urnFunctionsDecimal || decl.urn == urnFunctionsDatetime) &&
 		(decl.name == "min" || decl.name == "max"):

@@ -56,11 +56,11 @@ func (s *MySQLTestSuite) queryTable(sql string, substraitPlan []byte) arrow.Tabl
 func (s *MySQLTestSuite) TestSubstraitAggregate() {
 	for _, query := range []string{
 		"DROP TABLE IF EXISTS substrait_aggregate",
-		"CREATE TABLE substrait_aggregate (id BIGINT NOT NULL PRIMARY KEY, k INT, b BOOLEAN, v BIGINT, f DOUBLE, d DECIMAL(10, 2), dt DATE)",
+		"CREATE TABLE substrait_aggregate (id BIGINT NOT NULL PRIMARY KEY, k INT, b BOOLEAN, v BIGINT, f DOUBLE, d DECIMAL(10, 2), dt DATE, r FLOAT)",
 		"INSERT INTO substrait_aggregate VALUES " +
-			"(1, 1, 1, 10, 1.5, 1.25, '2024-01-01'), (2, 1, 0, 20, NULL, 2.50, '2024-06-01'), " +
-			"(3, 2, 2, NULL, 2.5, NULL, NULL), (4, NULL, -1, 40, -1.0, 3.75, '2023-01-01'), " +
-			"(5, NULL, NULL, 50, 4.0, -1.00, '2025-01-01'), (6, 2, 0, 60, 0.5, 0.10, '2024-03-03')",
+			"(1, 1, 1, 10, 1.5, 1.25, '2024-01-01', 1), (2, 1, 0, 20, NULL, 2.50, '2024-06-01', 2), " +
+			"(3, 2, 2, NULL, 2.5, NULL, NULL, 0.1), (4, NULL, -1, 40, -1.0, 3.75, '2023-01-01', 2), " +
+			"(5, NULL, NULL, 50, 4.0, -1.00, '2025-01-01', NULL), (6, 2, 0, 60, 0.5, 0.10, '2024-03-03', 0.2)",
 	} {
 		s.Require().NoError(s.stmt.SetSqlQuery(s.ctx, query))
 		_, err := s.stmt.ExecuteUpdate(s.ctx)
@@ -73,7 +73,7 @@ func (s *MySQLTestSuite) TestSubstraitAggregate() {
 	}()
 
 	schema := types.NamedStruct{
-		Names: []string{"id", "k", "b", "v", "f", "d", "dt"},
+		Names: []string{"id", "k", "b", "v", "f", "d", "dt", "r"},
 		Struct: types.StructType{
 			Nullability: types.NullabilityRequired,
 			Types: []types.Type{
@@ -84,6 +84,7 @@ func (s *MySQLTestSuite) TestSubstraitAggregate() {
 				&types.Float64Type{Nullability: types.NullabilityNullable},
 				&types.DecimalType{Precision: 10, Scale: 2, Nullability: types.NullabilityNullable},
 				&types.DateType{Nullability: types.NullabilityNullable},
+				&types.Float32Type{Nullability: types.NullabilityNullable},
 			},
 		},
 	}
@@ -254,6 +255,20 @@ func (s *MySQLTestSuite) TestSubstraitAggregate() {
 			},
 			names:    []string{"k", "s"},
 			expected: "SELECT k, SUM(v) AS s FROM substrait_aggregate GROUP BY k HAVING SUM(v) > 30 ORDER BY k",
+		},
+		{
+			// MySQL averages FLOATs as doubles, but the average of fp32 is an
+			// fp32: for 0.1 and 0.2, 0.15000000596 instead of 0.15000000224
+			name: "fp32_avg_compared",
+			build: func(b builders) (plan.Rel, error) {
+				agg, err := b.b.AggregateColumns(b.scan, []plan.AggRelMeasure{b.measure(arithmetic, "avg", nil, b.col(b.scan, 7))}, 1)
+				if err != nil {
+					return nil, err
+				}
+				return b.b.Filter(agg, b.fn(cmp, "equal", b.col(agg, 1), expr.NewPrimitiveLiteral(float32(0.15), false)))
+			},
+			names:    []string{"k", "a"},
+			expected: "SELECT k, CAST(AVG(r) AS FLOAT) AS a FROM substrait_aggregate GROUP BY k HAVING k = 2",
 		},
 		{
 			// Groups of the first few rows by id
